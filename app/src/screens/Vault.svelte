@@ -3,6 +3,8 @@
   import { big } from '../lib/format';
   import Addr from '../lib/Addr.svelte';
   import DeleteAll from '../lib/DeleteAll.svelte';
+  import JupiterGuide from '../lib/JupiterGuide.svelte';
+  import jupLogo from '../assets/jupiter.svg';
   import { prefs, type VaultSort } from '../lib/prefs';
   import { SvelteSet } from 'svelte/reactivity';
   import { cloud, PER_SEND, MAX_CLOUD, upload, restore, drop } from '../lib/cloud.svelte';
@@ -15,6 +17,8 @@
     onDeleted,
   }: { entries: Entry[]; onHunt: () => void; onBackup: () => void; onChanged: () => void; onDeleted: () => void } = $props();
   let wiping = $state(false);
+  // The key being walked into Jupiter Wallet, if any.
+  let jupiter = $state<Entry | null>(null);
 
   // Where each key is kept. Keys only in VanityCloud are listed too, so this is the one list of
   // every key; while signed out, the list is the vault on this PC alone.
@@ -249,6 +253,7 @@
               {#if onPc}
                 <button onclick={() => act(e.address, 'secret', () => engine.secret(e.address))}>show secret key</button>
                 <button onclick={() => act(e.address, 'saved', () => engine.exportFile(e.address))}>save key file</button>
+                <button onclick={() => (close(), (jupiter = e))}><img class="jup" src={jupLogo} alt="" />use in Jupiter Wallet</button>
               {:else}
                 <button disabled={!!cloud.busy} onclick={() => restore([e.address], onChanged)}>restore to this PC</button>
               {/if}
@@ -386,6 +391,7 @@
   </div>
 </div>
 
+{#if jupiter}<JupiterGuide address={jupiter.address} prefixLen={jupiter.prefixLen} suffixLen={jupiter.suffixLen} onClose={() => (jupiter = null)} />{/if}
 {#if wiping}<DeleteAll count={entries.length} onClose={() => (wiping = false)} onDone={onDeleted} />{/if}
 
 <style>
@@ -640,6 +646,12 @@
   .box b {
     color: var(--text);
     font-weight: 500;
+  }
+  .jup {
+    width: 13px;
+    height: 13px;
+    margin-right: 6px;
+    vertical-align: -2px;
   }
   .secret {
     margin-top: 10px;
