@@ -19,19 +19,23 @@ Johansen" (the certificate's standard wording of the maker's full name). The cer
 Windows may say "Windows protected your PC" for a while: click "More info", check the publisher,
 then "Run anyway". If it says "Unknown publisher", don't run it.
 
+The certificate is from Certum, and its SHA-1 thumbprint is
+`852FB4BA6F963983E6C916EDC4D94DC36C597E45`. The signature check below prints it.
+
 To double-check your download, run this in PowerShell. The hash should match the one on the release
 page, and the signature should say `Valid`:
 
 ```powershell
-Get-FileHash .\VanityVault_0.2.6-preview_x64-setup.exe
-Get-AuthenticodeSignature .\VanityVault_0.2.6-preview_x64-setup.exe | Format-List
+Get-FileHash .\VanityVault_0.3.0_x64-setup.exe
+Get-AuthenticodeSignature .\VanityVault_0.3.0_x64-setup.exe | Format-List
 ```
 
 ## How your keys stay safe
 
 - **Made on your PC, from strong randomness.** Every key comes fresh from Windows' secure random
-  source. The app never connects to Solana, never signs anything and never holds funds. Hunting
-  works offline.
+  source, and no key says anything about another: someone who learns one of your secret keys learns
+  nothing about the rest. The app never connects to Solana, never signs anything and never holds
+  funds. Hunting works offline.
 - **Every find is checked twice.** The graphics card finds a match, then separate code on the
   processor (the audited `ed25519-dalek` library) rebuilds the address from the key before it is
   kept. At startup the app also checks 1,024 keys from the card against the processor, and won't use
@@ -47,6 +51,27 @@ Get-AuthenticodeSignature .\VanityVault_0.2.6-preview_x64-setup.exe | Format-Lis
   you the exact message, byte for byte, and waits for you to click Send. The website shows a real
   account exactly as the server stores it.
 
+## Check that the app matches this code
+
+From 0.3.0 on, the app inside the installer is not built on the maker's PC. GitHub builds it from
+the tagged commit with [`.github/workflows/build.yml`](.github/workflows/build.yml) and attests it:
+a signed statement, kept by GitHub, that these exact bytes came from that commit. Each release
+carries that exe as `VanityVault_<version>_unsigned.exe`. With the
+[GitHub CLI](https://cli.github.com):
+
+```sh
+gh attestation verify VanityVault_0.3.0_unsigned.exe --repo tedkj/vanityvault
+```
+
+The installer holds the same exe with a code signature added, and nothing else changed. Windows can
+show that: the hash below leaves the signature out, so it is the same for the unsigned exe and for
+the `VanityVault.exe` you installed.
+
+```powershell
+(Get-AppLockerFileInformation .\VanityVault_0.3.0_unsigned.exe).Hash
+(Get-AppLockerFileInformation "$env:LOCALAPPDATA\Programs\VanityVault\VanityVault.exe").Hash
+```
+
 ## What's in this repository
 
 | Folder | What it is |
@@ -54,6 +79,7 @@ Get-AuthenticodeSignature .\VanityVault_0.2.6-preview_x64-setup.exe | Format-Lis
 | `app/` | The desktop app: a Rust core (`src-tauri/`) and a Svelte interface (`src/`), built with Tauri 2. |
 | `app/src-tauri/kernel/` | The program the graphics card runs. `gen/make.py` rebuilds it from scratch, so you can check it comes out byte for byte the same. |
 | `api/` | The VanityCloud server: a Cloudflare Worker with a D1 database. It stores locked data only. |
+| `.github/workflows/` | The build that GitHub runs for every release, and attests. |
 
 ## Building it yourself
 

@@ -1,0 +1,69 @@
+# Builds the app exe from a tagged commit on GitHub's own machine and attests it: a signed
+# statement, kept by GitHub, that these exact bytes were built from this commit by this file.
+# The release's installer wraps this exe (code signed afterwards, which only adds the signature).
+#
+# Check an exe:   gh attestation verify VanityVault_<version>_unsigned.exe --repo tedkj/vanityvault
+name: Build
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  exe:
+    runs-on: windows-2022
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24.13.0
+
+      - name: Rust 1.99.1
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --no-self-update
+          rustup default 1.99.1
+
+      - name: Interface
+        working-directory: app
+        run: |
+          npm ci
+          npm run build
+
+      # No build path in the exe: every folder is remapped to a neutral prefix, as installer\build.ps1 does.
+      - name: Exe
+        working-directory: app/src-tauri
+        shell: pwsh
+        run: |
+          $app = (Resolve-Path ..).Path
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
+          $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { "$env:USERPROFILE\.rustup" }
+          $remaps = @("$env:USERPROFILE=/home", "$cargoHome=/cargo", "$rustupHome=/rustup", "$app=/src")
+          $env:RUSTFLAGS = ($remaps | ForEach-Object { "--remap-path-prefix=$_" }) -join " "
+          cargo build --release --locked --features tauri/custom-protocol
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $out = "$env:GITHUB_WORKSPACE\VanityVault_${version}_unsigned.exe"
+          Copy-Item target\release\vanityvault.exe $out
+          "EXE=$out" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "sha256  $((Get-FileHash $out -Algorithm SHA256).Hash.ToLowerInvariant())"
+
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: ${{ env.EXE }}
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: exe
+          path: ${{ env.EXE }}
+          if-no-files-found: error
