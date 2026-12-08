@@ -616,9 +616,59 @@ static int list_any(const uchar addr[44], int len,
   return 0;
 }
 
+/* ------------------------------ seeds
+   The seeds of one batch are the ChaCha20 keystream (RFC 8439, nonce zero) under a key that is
+   fresh and random for that batch: block n gives seed 2n and seed 2n+1. Knowing any number of the
+   seeds tells nothing about the key or about any other seed. */
+
+#define ROTL32(x, n) (((x) << (n)) | ((x) >> (32 - (n))))
+#define CHACHA_QR(a, b, c, d) \
+  a += b; d ^= a; d = ROTL32(d, 16); \
+  c += d; b ^= c; b = ROTL32(b, 12); \
+  a += b; d ^= a; d = ROTL32(d, 8);  \
+  c += d; b ^= c; b = ROTL32(b, 7);
+
+static void chacha20_block(const uint key[8], ulong block, uchar out[64]) {
+  uint s[16], x[16];
+  s[0] = 0x61707865u; s[1] = 0x3320646eu; s[2] = 0x79622d32u; s[3] = 0x6b206574u;
+  for (int i = 0; i < 8; i++) s[4 + i] = key[i];
+  s[12] = (uint)block; s[13] = (uint)(block >> 32); s[14] = 0u; s[15] = 0u;
+  for (int i = 0; i < 16; i++) x[i] = s[i];
+  for (int r = 0; r < 10; r++) {
+    CHACHA_QR(x[0], x[4], x[8], x[12])
+    CHACHA_QR(x[1], x[5], x[9], x[13])
+    CHACHA_QR(x[2], x[6], x[10], x[14])
+    CHACHA_QR(x[3], x[7], x[11], x[15])
+    CHACHA_QR(x[0], x[5], x[10], x[15])
+    CHACHA_QR(x[1], x[6], x[11], x[12])
+    CHACHA_QR(x[2], x[7], x[8], x[13])
+    CHACHA_QR(x[3], x[4], x[9], x[14])
+  }
+  for (int i = 0; i < 16; i++) {
+    uint v = x[i] + s[i];
+    out[4 * i] = (uchar)v; out[4 * i + 1] = (uchar)(v >> 8);
+    out[4 * i + 2] = (uchar)(v >> 16); out[4 * i + 3] = (uchar)(v >> 24);
+  }
+}
+
+static void load_key(__global const uchar *key32, uint key[8]) {
+  for (int i = 0; i < 8; i++)
+    key[i] = (uint)key32[4 * i] | ((uint)key32[4 * i + 1] << 8)
+           | ((uint)key32[4 * i + 2] << 16) | ((uint)key32[4 * i + 3] << 24);
+}
+
+/* Seeds first .. first+K-1 of the batch. first and K are even. */
+static void make_seeds(const uint key[8], ulong first, uchar seeds[K][32]) {
+  for (int j = 0; j < K; j += 2) {
+    uchar blk[64];
+    chacha20_block(key, (first + (uint)j) >> 1, blk);
+    for (int i = 0; i < 32; i++) { seeds[j][i] = blk[i]; seeds[j + 1][i] = blk[32 + i]; }
+  }
+}
+
 /* ------------------------------ entry points */
 
-__kernel void grind(__global const uchar *base24,
+__kernel void grind(__global const uchar *key32,
                     ulong counter_base,
                     uint iters,
                     __global volatile uint *mcount,
@@ -629,16 +679,12 @@ __kernel void grind(__global const uchar *base24,
                     __global const uint * restrict LIST,
                     uint npre, uint nsuf) {
   size_t gid = get_global_id(0);
-  uchar base[24];
-  for (int i = 0; i < 24; i++) base[i] = base24[i];
+  uint key[8];
+  load_key(key32, key);
   uint nsub = iters / K;
   for (uint sb = 0; sb < nsub; sb++) {
     uchar seeds[K][32], pubs[K][32];
-    for (int j = 0; j < K; j++) {
-      for (int i = 0; i < 24; i++) seeds[j][i] = base[i];
-      ulong ctr = counter_base + (ulong)gid * iters + (ulong)sb * K + (uint)j;
-      for (int i = 0; i < 8; i++) seeds[j][24 + i] = (uchar)(ctr >> (8 * i));
-    }
+    make_seeds(key, counter_base + (ulong)gid * iters + (ulong)sb * K, seeds);
     pubkeys_batch(seeds, pubs, COMB);
     for (int j = 0; j < K; j++) {
       uchar addr[44];
@@ -655,6 +701,19 @@ __kernel void grind(__global const uchar *base24,
       }
     }
   }
+}
+
+/* The seeds a batch would use, written out so the host can check them: work-item g writes
+   seeds g*K .. g*K+K-1, 32 bytes each. */
+__kernel void seedtest(__global const uchar *key32, __global uchar *out) {
+  size_t gid = get_global_id(0);
+  uint key[8];
+  load_key(key32, key);
+  uchar seeds[K][32];
+  make_seeds(key, (ulong)gid * K, seeds);
+  __global uchar *o = out + gid * K * 32;
+  for (int j = 0; j < K; j++)
+    for (int i = 0; i < 32; i++) o[j * 32 + i] = seeds[j][i];
 }
 
 /* per seed: sha512[64] | pub[32] | addrlen[1] | addr[44] = 141 bytes.
