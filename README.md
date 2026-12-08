@@ -26,8 +26,8 @@ To double-check your download, run this in PowerShell. The hash should match the
 page, and the signature should say `Valid`:
 
 ```powershell
-Get-FileHash .\VanityVault_0.3.2_x64-setup.exe
-Get-AuthenticodeSignature .\VanityVault_0.3.2_x64-setup.exe | Format-List
+Get-FileHash .\VanityVault_0.3.3_x64-setup.exe
+Get-AuthenticodeSignature .\VanityVault_0.3.3_x64-setup.exe | Format-List
 ```
 
 ## How your keys stay safe
@@ -58,6 +58,17 @@ Get-AuthenticodeSignature .\VanityVault_0.3.2_x64-setup.exe | Format-List
   you the exact message, byte for byte, and waits for you to click Send. The website shows a real
   account exactly as the server stores it.
 
+## Start from a clean PC
+
+VanityVault is only as safe as the PC it runs on. If that PC already has malware on it, or someone
+else has had admin access to it, no vault can protect your keys: a program that runs as you can read
+what you type and what is in memory. The app can't see that, and it can't fix it.
+
+- **For a fun address with little in it,** your everyday PC is fine if you keep it clean.
+- **For larger amounts, use a PC you know is clean.** A spare laptop with a fresh Windows install is
+  best. The hunt needs no network, so that PC can stay offline the whole time.
+- **A key file you save is plain text.** Once it is outside the vault, keeping it safe is up to you.
+
 ## Check that the app matches this code
 
 From 0.3.0 on, the app inside the installer is not built on the maker's PC. GitHub builds it from
@@ -67,7 +78,8 @@ carries that exe as `VanityVault_<version>_unsigned.exe`. With the
 [GitHub CLI](https://cli.github.com):
 
 ```sh
-gh attestation verify VanityVault_0.3.2_unsigned.exe --repo tedkj/vanityvault
+gh attestation verify VanityVault_0.3.3_unsigned.exe --repo tedkj/vanityvault \
+  --signer-workflow tedkj/vanityvault/.github/workflows/build.yml --source-ref refs/tags/v0.3.3
 ```
 
 The installer holds the same exe with a code signature added, and nothing else changed. Windows can
@@ -75,7 +87,7 @@ show that: the hash below leaves the signature out, so it is the same for the un
 the `VanityVault.exe` you installed.
 
 ```powershell
-(Get-AppLockerFileInformation .\VanityVault_0.3.2_unsigned.exe).Hash
+(Get-AppLockerFileInformation .\VanityVault_0.3.3_unsigned.exe).Hash
 (Get-AppLockerFileInformation "$env:LOCALAPPDATA\Programs\VanityVault\VanityVault.exe").Hash
 ```
 

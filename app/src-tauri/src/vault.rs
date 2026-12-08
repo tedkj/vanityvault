@@ -500,11 +500,24 @@ impl Vault {
         Ok(opened)
     }
 
-    /// True when `password` opens the vault file. Changes nothing.
+    /// True when `password` is this vault's password. Changes nothing.
+    ///
+    /// An open vault is checked against itself: the password must unwrap the very key the vault
+    /// is open with, from the copy of the file read when it was opened. The file on disk is not
+    /// asked, so swapping it for another vault does not get another password accepted. A locked
+    /// vault has only the file to check against.
     pub fn check(&self, password: &str) -> Result<(), String> {
-        let file = self.read()?;
-        let kek = derive(&master_key(password, &file.kdf)?[..], "vanityvault/v1/kek");
-        unseal(&kek, &aad(&file.vault_id, "key/password"), &file.key_by_password).map(|_| ()).ok_or_else(|| "Wrong vault password.".into())
+        let wrong = || "Wrong vault password.".to_string();
+        let Some(o) = &self.open else {
+            let file = self.read()?;
+            let kek = derive(&master_key(password, &file.kdf)?[..], "vanityvault/v1/kek");
+            return unseal(&kek, &aad(&file.vault_id, "key/password"), &file.key_by_password).map(|_| ()).ok_or_else(wrong);
+        };
+        let kek = derive(&master_key(password, &o.file.kdf)?[..], "vanityvault/v1/kek");
+        let key = unseal(&kek, &aad(&o.file.vault_id, "key/password"), &o.file.key_by_password).ok_or_else(wrong)?;
+        // Compared without stopping at the first difference.
+        let same = key.len() == 32 && key.iter().zip(o.key.iter()).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0;
+        same.then_some(()).ok_or_else(wrong)
     }
 
     /// Deletes the vault file for good, after checking the password. Afterwards a new vault can

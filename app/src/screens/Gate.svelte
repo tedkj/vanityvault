@@ -75,6 +75,7 @@
       <p class="lead">
         Every key you find is kept on this PC in one encrypted file, and your vault password locks it. Nobody can reset it for you, us included.
       </p>
+      <div class="hint">A vault is only as safe as the PC it is on. For larger amounts, use a PC you know is clean.</div>
     {:else if mode === 'recovery'}
       <div class="label">Step 2 of 2</div>
       <h1>Your vault recovery <em class="s grad">key.</em></h1>
