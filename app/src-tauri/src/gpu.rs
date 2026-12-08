@@ -258,6 +258,8 @@ impl Gpu {
                 .set_local_work_size(self.local)
                 .enqueue_nd_range(&self.queue))?;
             cl(self.queue.enqueue_read_buffer(&self.count, CL_BLOCKING, 0, &mut count, &[]))?;
+            // The batch is done: its key does not stay on the card.
+            cl(self.queue.enqueue_write_buffer(&mut self.base, CL_BLOCKING, 0, &[0u8; 32], &[]))?;
         }
 
         let mut seeds = Vec::new();

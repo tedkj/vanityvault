@@ -73,7 +73,25 @@
     reset();
     status = 'locked';
   }
+
+  // The vault locks itself after 15 minutes without a click or a key press. A running hunt keeps
+  // it open, since every find has to go into the vault.
+  const IDLE_MS = 15 * 60 * 1000;
+  let touched = Date.now();
+  let ticked = 0;
+  const touch = () => (touched = Date.now());
+  $effect(() => {
+    const offTick = engine.onTick(() => (ticked = Date.now()));
+    const timer = window.setInterval(() => {
+      const hunting = Date.now() - ticked < 5000;
+      if (hunting) touch();
+      else if (status === 'open' && Date.now() - touched > IDLE_MS) lock();
+    }, 20000);
+    return () => (offTick(), clearInterval(timer));
+  });
 </script>
+
+<svelte:window onpointerdown={touch} onkeydown={touch} onwheel={touch} />
 
 <div class="shell">
   <header data-tauri-drag-region>

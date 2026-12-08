@@ -486,16 +486,39 @@ pub fn vault_list(vault: State<SharedVault>) -> Vec<EntryView> {
     vault.lock().unwrap().list()
 }
 
-#[tauri::command]
-pub fn vault_secret(vault: State<SharedVault>, address: String) -> Result<String, String> {
-    vault.lock().unwrap().secret_base58(&address)
+// A secret key leaves the vault in three ways: shown, copied or saved as a file. Each asks for the
+// vault password again, so an open vault left unattended does not give its keys away. The check is
+// the slow password step, so these stay off the UI thread.
+
+#[tauri::command(async)]
+pub fn vault_secret(vault: State<SharedVault>, address: String, password: String) -> Result<String, String> {
+    let password = Zeroizing::new(password);
+    let vault = vault.lock().unwrap();
+    vault.check(&password)?;
+    vault.secret_base58(&address)
+}
+
+/// Copies a secret key to the clipboard (kept out of clipboard history, cleared after 30 seconds)
+/// without it passing through the window.
+#[tauri::command(async)]
+pub fn vault_copy_secret(vault: State<SharedVault>, address: String, password: String) -> Result<(), String> {
+    let password = Zeroizing::new(password);
+    let secret = {
+        let vault = vault.lock().unwrap();
+        vault.check(&password)?;
+        Zeroizing::new(vault.secret_base58(&address)?)
+    };
+    crate::clip::copy(&secret)
 }
 
 /// Saves the Solana keypair file into the user's Downloads folder and returns where it went.
-#[tauri::command]
-pub fn vault_export(app: AppHandle, vault: State<SharedVault>, address: String) -> Result<String, String> {
+#[tauri::command(async)]
+pub fn vault_export(app: AppHandle, vault: State<SharedVault>, address: String, password: String) -> Result<String, String> {
+    let password = Zeroizing::new(password);
     let dir = app.path().download_dir().map_err(|_| "Could not find your Downloads folder.")?;
-    Ok(vault.lock().unwrap().export_json(&address, &dir)?.display().to_string())
+    let vault = vault.lock().unwrap();
+    vault.check(&password)?;
+    Ok(vault.export_json(&address, &dir)?.display().to_string())
 }
 
 /// Deletes these keys from the vault on this PC, writing the vault file once.

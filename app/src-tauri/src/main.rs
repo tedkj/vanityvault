@@ -58,6 +58,7 @@ fn main() {
             backup::backup_delete_account,
             backup::net_answer,
             clip::copy_private,
+            engine::vault_copy_secret,
         ])
         .build(tauri::generate_context!())
         .expect("VanityVault failed to start")

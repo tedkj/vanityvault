@@ -63,8 +63,11 @@ const real = {
   vaultDestroy: (password: string) => invoke<void>('vault_destroy', { password }),
   lock: () => invoke<void>('vault_lock'),
   list: () => invoke<Entry[]>('vault_list'),
-  secret: (address: string) => invoke<string>('vault_secret', { address }),
-  exportFile: (address: string) => invoke<string>('vault_export', { address }),
+  // Showing, copying or saving a secret key asks for the vault password again, checked in the core.
+  secret: (address: string, password: string) => invoke<string>('vault_secret', { address, password }),
+  // Straight from the vault to the clipboard: the key never passes through the window.
+  copySecret: (address: string, password: string) => invoke<void>('vault_copy_secret', { address, password }),
+  exportFile: (address: string, password: string) => invoke<string>('vault_export', { address, password }),
   // Deletes keys from the vault on this PC; returns how many went.
   remove: (addresses: string[]) => invoke<number>('vault_delete', { addresses }),
 
@@ -220,8 +223,21 @@ function mock(): typeof real {
       user = '';
     },
     list: async () => entries,
-    secret: async () => 'PreviewOnly' + 'x'.repeat(76),
-    exportFile: async (a) => `C:\\Users\\you\\Downloads\\${a}.json`,
+    secret: async (_a, p) => {
+      await pause(600);
+      if (!p) throw 'Wrong vault password.';
+      return 'PreviewOnly' + 'x'.repeat(76);
+    },
+    copySecret: async (_a, p) => {
+      await pause(600);
+      if (!p) throw 'Wrong vault password.';
+      await navigator.clipboard.writeText('PreviewOnly' + 'x'.repeat(76));
+    },
+    exportFile: async (a, p) => {
+      await pause(600);
+      if (!p) throw 'Wrong vault password.';
+      return `C:\\Users\\you\\Downloads\\${a}.json`;
+    },
     remove: async (as) => {
       const n = entries.length;
       entries = entries.filter((e) => !as.includes(e.address));

@@ -13,28 +13,37 @@
     { t: 'Open the wallet list', p: 'Open Jupiter Wallet in your browser. Click <b>the wallet name at the top</b> to open the list of wallets, then <b>Add New Wallet</b> at the bottom.' },
     { t: 'Import, not create', p: 'On the welcome screen, click <b>Import an existing wallet</b>.' },
     { t: 'Choose Private Key', p: 'A vanity address has no seed phrase, so click <b>Private Key</b>.' },
-    { t: 'Paste the key', p: 'Copy the secret key here, paste it into the box in Jupiter Wallet and click <b>Next</b>.' },
+    { t: 'Paste the key', p: 'Type your vault password and copy the secret key here. Paste it into the box in Jupiter Wallet and click <b>Next</b>.' },
     { t: 'Check the address', p: 'Finish the import in Jupiter Wallet. The new wallet it shows must have exactly this address:' },
   ];
   let at = $state(0);
   let copied = $state(false);
+  let pw = $state('');
+  let busy = $state(false);
   let err = $state('');
   let timer = 0;
 
   async function copyKey() {
+    if (!pw || busy) return;
     err = '';
+    busy = true;
     try {
-      // The key goes straight from the vault to the clipboard and is never shown here.
-      await engine.copyPrivate(await engine.secret(address));
+      // The core checks the password and puts the key on the clipboard itself: it never passes
+      // through this window.
+      await engine.copySecret(address, pw);
+      pw = '';
       copied = true;
       clearTimeout(timer);
       timer = window.setTimeout(() => (copied = false), 30000);
     } catch (e) {
       err = String(e);
     }
+    busy = false;
   }
   const onKey = (e: KeyboardEvent) => {
     if (e.key === 'Escape') onClose();
+    // Arrow keys belong to the password box while it has the focus.
+    else if (e.target instanceof HTMLInputElement) return;
     else if (e.key === 'ArrowRight' && at < steps.length - 1) at++;
     else if (e.key === 'ArrowLeft' && at > 0) at--;
   };
@@ -96,7 +105,8 @@
       <div class="hint">The key is copied in the next step, in a form Jupiter Wallet accepts (base58).</div>
     {:else if at === 3}
       <div class="row">
-        <button class="btn pri sm" onclick={copyKey}>{copied ? 'Copied. Clears in 30 s' : 'Copy secret key'}</button>
+        <input class="in pw" type="password" bind:value={pw} placeholder="Vault password" onkeydown={(ev) => ev.key === 'Enter' && copyKey()} />
+        <button class="btn pri sm" disabled={!pw || busy} onclick={copyKey}>{busy ? 'Checking' : copied ? 'Copied. Clears in 30 s' : 'Copy secret key'}</button>
       </div>
       <div class="hint" class:bad={!!err}>
         {err || 'Paste it only into the Jupiter Wallet extension itself. Never into a website, a chat or a form: anyone who gets this key can take everything in the wallet.'}
@@ -338,6 +348,15 @@
     display: flex;
     gap: 8px;
     margin-top: 14px;
+  }
+  .in.pw {
+    flex: 1;
+    min-width: 0;
+    height: 36px;
+    margin: 0;
+    padding: 0 14px;
+    border-radius: 10px;
+    font-size: 13.5px;
   }
   .hint {
     margin-top: 12px;

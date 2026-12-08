@@ -99,7 +99,11 @@
 
   // One key at a time can be open for an action.
   // 'drop' asks before removing a key whose only copy is in VanityCloud.
-  let open = $state<{ address: string; kind: 'secret' | 'saved' | 'delete' | 'drop' | 'error'; text: string } | null>(null);
+  // 'ask' is the vault password step before a key is shown ('secret') or saved as a file ('saved').
+  let open = $state<{ address: string; kind: 'ask' | 'secret' | 'saved' | 'delete' | 'drop' | 'error'; text: string } | null>(null);
+  let pw = $state('');
+  let askErr = $state('');
+  let askBusy = $state(false);
   let copied = $state('');
   let hideTimer = 0;
 
@@ -119,16 +123,28 @@
   function close() {
     clearTimeout(hideTimer);
     open = null;
+    pw = '';
+    askErr = '';
   }
-  async function act(address: string, kind: 'secret' | 'saved', run: () => Promise<string>) {
+  function ask(address: string, want: 'secret' | 'saved') {
     close();
+    open = { address, kind: 'ask', text: want };
+  }
+  // The core checks the password before it hands out anything.
+  async function reveal(address: string, want: string) {
+    if (!pw || askBusy) return;
+    askBusy = true;
+    askErr = '';
     try {
-      open = { address, kind, text: await run() };
+      const text = want === 'saved' ? await engine.exportFile(address, pw) : await engine.secret(address, pw);
+      close();
+      open = { address, kind: want === 'saved' ? 'saved' : 'secret', text };
       // A shown secret hides itself again after half a minute.
-      if (kind === 'secret') hideTimer = window.setTimeout(close, 30000);
+      if (want !== 'saved') hideTimer = window.setTimeout(close, 30000);
     } catch (e) {
-      open = { address, kind: 'error', text: String(e) };
+      askErr = String(e);
     }
+    askBusy = false;
   }
   async function remove(address: string) {
     try {
@@ -251,8 +267,8 @@
             <span class="acts">
               <button onclick={() => copy(e.address, e.address)}>{copied === e.address ? 'copied' : 'copy address'}</button>
               {#if onPc}
-                <button onclick={() => act(e.address, 'secret', () => engine.secret(e.address))}>show secret key</button>
-                <button onclick={() => act(e.address, 'saved', () => engine.exportFile(e.address))}>save key file</button>
+                <button onclick={() => ask(e.address, 'secret')}>show secret key</button>
+                <button onclick={() => ask(e.address, 'saved')}>save key file</button>
                 <button onclick={() => (close(), (jupiter = e))}><img class="jup" src={jupLogo} alt="" />use in Jupiter Wallet</button>
               {:else}
                 <button disabled={!!cloud.busy} onclick={() => restore([e.address], onChanged)}>restore to this PC</button>
@@ -267,7 +283,32 @@
             </span>
           </div>
 
-          {#if mine?.kind === 'secret'}
+          {#if mine?.kind === 'ask'}
+            <div class="box warn">
+              {#if mine.text === 'saved'}
+                <b>This saves the key as plain text.</b> The file has no password on it, so anyone who gets the file gets the wallet. Once it is
+                saved, keeping it safe is up to you: the app can only protect keys that are inside the vault.
+              {:else}
+                <b>Your vault password, to show this key.</b> It stays on screen for 30 seconds, then hides again.
+              {/if}
+              <div class="row">
+                <!-- svelte-ignore a11y_autofocus -->
+                <input
+                  class="in pw"
+                  type="password"
+                  bind:value={pw}
+                  placeholder="Vault password"
+                  autofocus
+                  onkeydown={(ev) => ev.key === 'Enter' && reveal(e.address, mine.text)}
+                />
+                <button class="btn pri sm" disabled={!pw || askBusy} onclick={() => reveal(e.address, mine.text)}>
+                  {askBusy ? 'Checking' : mine.text === 'saved' ? 'Save key file' : 'Show secret key'}
+                </button>
+                <button class="btn sm" onclick={close}>Cancel</button>
+              </div>
+              {#if askErr}<div class="hint bad">{askErr}</div>{/if}
+            </div>
+          {:else if mine?.kind === 'secret'}
             <div class="box warn">
               <b>Anyone who sees this can take everything in this wallet.</b> In Phantom or Solflare, choose "Import private key" and paste it.
               <div class="secret mono">{mine.text}</div>
@@ -646,6 +687,15 @@
   .box b {
     color: var(--text);
     font-weight: 500;
+  }
+  .in.pw {
+    flex: 1;
+    min-width: 0;
+    height: 36px;
+    margin: 0;
+    padding: 0 14px;
+    border-radius: 10px;
+    font-size: 13.5px;
   }
   .jup {
     width: 13px;

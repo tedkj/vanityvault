@@ -10,8 +10,11 @@ pub const CLEAR_AFTER: Duration = Duration::from_secs(30);
 
 #[tauri::command]
 pub fn copy_private(text: String) -> Result<(), String> {
-    let text = Zeroizing::new(text);
-    let seq = imp::set(&text)?;
+    copy(&Zeroizing::new(text))
+}
+
+pub fn copy(text: &str) -> Result<(), String> {
+    let seq = imp::set(text)?;
     std::thread::spawn(move || {
         std::thread::sleep(CLEAR_AFTER);
         imp::clear_if_unchanged(seq);
