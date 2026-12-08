@@ -7,8 +7,15 @@
 //! - each entry is XChaCha20-Poly1305 under the vault key with a random 24-byte nonce.
 //! The AAD ties every blob to this vault and to its role, so blobs can't be swapped around.
 //! Nothing in the file is readable without the password or the recovery key, addresses included.
+//!
+//! Every entry is tamper-proof on its own; the `state` record makes the file tamper-evident as a
+//! whole. It holds a save counter and a fingerprint of the list of keys, locked with the vault
+//! key, so a key that was cut out shows. The last counter is also remembered outside the file
+//! (`remembering`), so an older copy of the whole file shows too. Both are warnings, not refusals:
+//! putting a backup back is a fair thing to do, and whoever can swap the file can also wipe that
+//! memory. See `Opened`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -22,7 +29,7 @@ use ed25519_dalek::SigningKey;
 use hkdf::Hkdf;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 const FORMAT: u32 = 1;
@@ -78,6 +85,62 @@ struct VaultFile {
     /// can steer a forgetful user back to it instead of into a second account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cloud: Option<Sealed>,
+    /// The save counter and the fingerprint of the key list (`State`), locked with the vault key.
+    /// Files from before version 0.3.2 have none and get one the first time they are opened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    state: Option<Sealed>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct State {
+    /// Goes up by one with every save of the file.
+    n: u64,
+    /// SHA-256 over the sorted ids of every entry in the file.
+    ids: String,
+}
+
+/// What opening the vault found. The vault is open in all three cases; the last two are for the
+/// user to look at and then `accept` or lock again.
+#[derive(Serialize, Clone, Copy, PartialEq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum Opened {
+    Open,
+    /// The file is a complete, valid vault, but an older save than this PC last saw.
+    Older,
+    /// The list of keys is not the one the app last saved, or the state record is gone or unreadable.
+    Changed,
+}
+
+fn fingerprint(file: &VaultFile) -> String {
+    let mut ids: Vec<&str> = file.entries.iter().map(|e| e.id.as_str()).collect();
+    ids.sort_unstable();
+    let mut h = Sha256::new();
+    for id in ids {
+        h.update(id.as_bytes());
+        h.update(b"\n");
+    }
+    hex(&h.finalize())
+}
+
+/// The save counter this PC last saw for a vault, kept in a small file away from the vault file.
+fn seen(at: &Option<PathBuf>, vault_id: &str) -> Option<u64> {
+    let map: BTreeMap<String, u64> = serde_json::from_slice(&fs::read(at.as_ref()?).ok()?).ok()?;
+    map.get(vault_id).copied()
+}
+
+/// Remembers a vault's save counter, or forgets the vault with None. Best effort: a PC that
+/// can't write this file loses the older-copy warning, nothing else.
+fn remember(at: &Option<PathBuf>, vault_id: &str, n: Option<u64>) {
+    let Some(at) = at else { return };
+    let mut map: BTreeMap<String, u64> = fs::read(at).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    match n {
+        Some(n) => map.insert(vault_id.to_string(), n),
+        None => map.remove(vault_id),
+    };
+    if let Some(dir) = at.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let _ = fs::write(at, serde_json::to_vec(&map).expect("a map of numbers always serializes"));
 }
 
 /// What the UI may see of a key: everything except the secret.
@@ -109,10 +172,14 @@ struct Open {
     /// written by `save`.
     unsaved: usize,
     saved_at: Option<Instant>,
+    /// The highest save counter known for this vault, from the file or from this PC's memory.
+    counter: u64,
 }
 
 pub struct Vault {
     path: PathBuf,
+    /// Where this PC remembers each vault's last save counter, if anywhere.
+    seen: Option<PathBuf>,
     open: Option<Open>,
 }
 
@@ -262,7 +329,62 @@ impl Entry {
 
 impl Vault {
     pub fn new(path: PathBuf) -> Self {
-        Self { path, open: None }
+        Self { path, seen: None, open: None }
+    }
+
+    /// Keeps each vault's last save counter in the file `seen`, which should live in another
+    /// folder than the vault file, so an old vault file that comes back is noticed.
+    pub fn remembering(mut self, seen: PathBuf) -> Self {
+        self.seen = Some(seen);
+        self
+    }
+
+    /// Compares the file with its own state record and with this PC's memory. Returns what was
+    /// found and the highest save counter known.
+    fn assess(&self, file: &VaultFile, key: &[u8; 32]) -> (Opened, u64) {
+        let seen = seen(&self.seen, &file.vault_id);
+        let top = seen.unwrap_or(0);
+        let Some(sealed) = &file.state else {
+            // No record: a file from before 0.3.2, unless this PC has seen this vault with one.
+            return (if seen.is_some() { Opened::Changed } else { Opened::Open }, top);
+        };
+        let state = unseal(key, &aad(&file.vault_id, "state"), sealed).and_then(|p| serde_json::from_slice::<State>(&p).ok());
+        match state {
+            None => (Opened::Changed, top),
+            Some(s) if s.ids != fingerprint(file) => (Opened::Changed, top.max(s.n)),
+            Some(s) if s.n < top => (Opened::Older, top),
+            Some(s) => (Opened::Open, s.n),
+        }
+    }
+
+    /// Writes the file with a fresh state record: the next save counter and the fingerprint of the
+    /// keys in it now. This PC remembers the counter.
+    fn stamp(path: &Path, seen: &Option<PathBuf>, o: &mut Open) -> Result<(), String> {
+        o.counter += 1;
+        let state = State { n: o.counter, ids: fingerprint(&o.file) };
+        let plain = serde_json::to_vec(&state).expect("plain data always serializes");
+        o.file.state = Some(seal(&o.key, &aad(&o.file.vault_id, "state"), &plain));
+        Self::write(path, &o.file)?;
+        remember(seen, &o.file.vault_id, Some(o.counter));
+        Ok(())
+    }
+
+    /// A vault that opened without a warning: a file from before 0.3.2 gets its state record, and
+    /// this PC's memory catches up with a file that is ahead of it (a vault moved from another PC).
+    fn settle(&mut self) {
+        let Some(o) = &mut self.open else { return };
+        if o.file.state.is_none() {
+            let _ = Self::stamp(&self.path, &self.seen, o);
+        } else if seen(&self.seen, &o.file.vault_id) != Some(o.counter) {
+            remember(&self.seen, &o.file.vault_id, Some(o.counter));
+        }
+    }
+
+    /// The user looked at an `Older` or `Changed` warning and keeps this file: it becomes the
+    /// current save.
+    pub fn accept(&mut self) -> Result<(), String> {
+        let o = self.open.as_mut().ok_or("The vault is locked.")?;
+        Self::stamp(&self.path, &self.seen, o)
     }
 
     pub fn status(&self) -> &'static str {
@@ -331,25 +453,31 @@ impl Vault {
             kdf,
             entries: Vec::new(),
             cloud: None,
+            state: None,
         };
-        Self::write(&self.path, &file)?;
-        self.open = Some(Open { file, key, entries: Vec::new(), unsaved: 0, saved_at: None });
+        let mut o = Open { file, key, entries: Vec::new(), unsaved: 0, saved_at: None, counter: 0 };
+        Self::stamp(&self.path, &self.seen, &mut o)?;
+        self.open = Some(o);
         Ok(recovery_text(&recovery))
     }
 
-    pub fn unlock(&mut self, password: &str) -> Result<(), String> {
+    pub fn unlock(&mut self, password: &str) -> Result<Opened, String> {
         let file = self.read()?;
         let kek = derive(&master_key(password, &file.kdf)?[..], "vanityvault/v1/kek");
         let key = unseal(&kek, &aad(&file.vault_id, "key/password"), &file.key_by_password)
             .and_then(|k| to_secret(&k))
             .ok_or("Wrong password.")?;
         let entries = Self::load_entries(&file, &key)?;
-        self.open = Some(Open { file, key, entries, unsaved: 0, saved_at: None });
-        Ok(())
+        let (opened, counter) = self.assess(&file, &key);
+        self.open = Some(Open { file, key, entries, unsaved: 0, saved_at: None, counter });
+        if opened == Opened::Open {
+            self.settle();
+        }
+        Ok(opened)
     }
 
     /// Opens the vault with the recovery key and sets a new password. The recovery key stays valid.
-    pub fn recover(&mut self, recovery_key: &str, new_password: &str, kdf: Kdf) -> Result<(), String> {
+    pub fn recover(&mut self, recovery_key: &str, new_password: &str, kdf: Kdf) -> Result<Opened, String> {
         let mut file = self.read()?;
         let recovery = recovery_bytes(recovery_key).ok_or("That is not a valid recovery key. It has 32 letters and digits.")?;
         let key = unseal(&derive(&recovery[..], "vanityvault/v1/recovery"), &aad(&file.vault_id, "key/recovery"), &file.key_by_recovery)
@@ -359,12 +487,17 @@ impl Vault {
             return Err("That password is too easy to guess. Use a longer phrase.".into());
         }
         let entries = Self::load_entries(&file, &key)?;
+        // The new password goes into the file as it is: its state record stays for `accept`.
+        let (opened, counter) = self.assess(&file, &key);
         file.kdf = KdfFile { alg: "argon2id".into(), m_kib: kdf.m_kib, t: kdf.t, p: kdf.p, salt: B64.encode(random::<16>()) };
         let kek = derive(&master_key(new_password, &file.kdf)?[..], "vanityvault/v1/kek");
         file.key_by_password = seal(&kek, &aad(&file.vault_id, "key/password"), &key[..]);
         Self::write(&self.path, &file)?;
-        self.open = Some(Open { file, key, entries, unsaved: 0, saved_at: None });
-        Ok(())
+        self.open = Some(Open { file, key, entries, unsaved: 0, saved_at: None, counter });
+        if opened == Opened::Open {
+            self.settle();
+        }
+        Ok(opened)
     }
 
     /// True when `password` opens the vault file. Changes nothing.
@@ -378,13 +511,16 @@ impl Vault {
     /// be made.
     pub fn destroy(&mut self, password: &str) -> Result<(), String> {
         self.check(password)?;
+        let vault_id = self.read()?.vault_id;
         self.open = None;
-        fs::remove_file(&self.path).map_err(|e| format!("Could not delete the vault file: {e}"))
+        fs::remove_file(&self.path).map_err(|e| format!("Could not delete the vault file: {e}"))?;
+        remember(&self.seen, &vault_id, None);
+        Ok(())
     }
 
     /// Writes the open vault to its file. Every waiting key goes with it.
-    fn save(path: &Path, o: &mut Open) -> Result<(), String> {
-        Self::write(path, &o.file)?;
+    fn save(path: &Path, seen: &Option<PathBuf>, o: &mut Open) -> Result<(), String> {
+        Self::stamp(path, seen, o)?;
         o.unsaved = 0;
         o.saved_at = Some(Instant::now());
         Ok(())
@@ -408,7 +544,7 @@ impl Vault {
         let path = self.path.clone();
         let o = self.open.as_mut().ok_or("The vault is locked.")?;
         o.file.cloud = username.map(|u| seal(&o.key, &aad(&o.file.vault_id, "cloud"), u.as_bytes()));
-        Self::save(&path, o)
+        Self::save(&path, &self.seen, o)
     }
 
     pub fn list(&self) -> Vec<EntryView> {
@@ -425,7 +561,7 @@ impl Vault {
         let sealed = seal(&o.key, &aad(&o.file.vault_id, &format!("entry/{id}")), &entry.plain());
         o.file.entries.push(FileEntry { id: id.clone(), sealed });
         o.entries.push(Stored { id, entry });
-        Self::save(&path, o)
+        Self::save(&path, &self.seen, o)
     }
 
     /// Like `add`, for hunt list finds, which can come hundreds at a time. The key is in the open
@@ -446,14 +582,14 @@ impl Vault {
         if o.saved_at.is_some_and(|t| t.elapsed() < SAVE_GAP) {
             return Ok(());
         }
-        Self::save(&path, o)
+        Self::save(&path, &self.seen, o)
     }
 
     /// Writes the waiting keys, if there are any and the last save is `SAVE_GAP` or more ago.
     /// A running hunt calls this a few times a second.
     pub fn save_due(&mut self) -> Result<(), String> {
         match &mut self.open {
-            Some(o) if o.unsaved > 0 && !o.saved_at.is_some_and(|t| t.elapsed() < SAVE_GAP) => Self::save(&self.path, o),
+            Some(o) if o.unsaved > 0 && !o.saved_at.is_some_and(|t| t.elapsed() < SAVE_GAP) => Self::save(&self.path, &self.seen, o),
             _ => Ok(()),
         }
     }
@@ -461,7 +597,7 @@ impl Vault {
     /// Writes the waiting keys now, if there are any.
     pub fn flush(&mut self) -> Result<(), String> {
         match &mut self.open {
-            Some(o) if o.unsaved > 0 => Self::save(&self.path, o),
+            Some(o) if o.unsaved > 0 => Self::save(&self.path, &self.seen, o),
             _ => Ok(()),
         }
     }
@@ -483,7 +619,7 @@ impl Vault {
             added += 1;
         }
         if added > 0 {
-            Self::save(&path, o)?;
+            Self::save(&path, &self.seen, o)?;
         }
         Ok(added)
     }
@@ -536,7 +672,7 @@ impl Vault {
         }
         o.entries.retain(|s| !gone.contains(&s.id));
         o.file.entries.retain(|fe| !gone.contains(&fe.id));
-        Self::save(&path, o)?;
+        Self::save(&path, &self.seen, o)?;
         Ok(gone.len())
     }
 }

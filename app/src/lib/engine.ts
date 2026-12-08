@@ -17,6 +17,9 @@ export type Estimate = { mean: number; words: number; listMean: number; soon: nu
 export type Card = { state: 'starting' | 'ready' | 'none'; name: string };
 export type About = { threads: number; card: Card };
 export type Status = 'none' | 'locked' | 'open';
+// What opening the vault found: 'older' (an older save of the file than this PC last saw) and
+// 'changed' (not the list of keys the app last saved) are warnings to accept or lock again.
+export type Opened = 'open' | 'older' | 'changed';
 export type Strength = { score: number; ok: boolean; hint: string };
 // `remembered`: the VanityCloud account this vault knows it has ('' for none), signed in or not.
 export type BackupStatus = { signedIn: boolean; username: string; remembered: string };
@@ -56,8 +59,10 @@ const real = {
   status: () => invoke<Status>('vault_status'),
   passwordCheck: (password: string) => invoke<Strength>('password_check', { password }),
   create: (password: string) => invoke<string>('vault_create', { password }),
-  unlock: (password: string) => invoke<void>('vault_unlock', { password }),
-  recover: (recoveryKey: string, password: string) => invoke<void>('vault_recover', { recoveryKey, password }),
+  unlock: (password: string) => invoke<Opened>('vault_unlock', { password }),
+  recover: (recoveryKey: string, password: string) => invoke<Opened>('vault_recover', { recoveryKey, password }),
+  // "Open anyway", after an 'older' or 'changed' warning.
+  vaultAccept: () => invoke<void>('vault_accept'),
   // "Delete everything": check the vault password first, delete the vault file last.
   vaultCheck: (password: string) => invoke<void>('vault_check', { password }),
   vaultDestroy: (password: string) => invoke<void>('vault_destroy', { password }),
@@ -210,11 +215,18 @@ function mock(): typeof real {
     },
     unlock: async (p) => {
       await pause(900);
+      // The preview shows the two warnings for the passwords "older" and "changed".
+      if (p === 'older' || p === 'changed') return p;
       if (p !== 'preview') throw 'Wrong password.';
       status = 'open';
+      return 'open';
     },
     recover: async () => {
       await pause(900);
+      status = 'open';
+      return 'open';
+    },
+    vaultAccept: async () => {
       status = 'open';
     },
     lock: async () => {

@@ -1,12 +1,14 @@
 <script lang="ts">
-  import { engine, type Status, type Strength } from '../lib/engine';
+  import { engine, type Opened, type Status, type Strength } from '../lib/engine';
   import KeyCard from '../lib/KeyCard.svelte';
 
   let { status, onOpen }: { status: Status; onOpen: () => void } = $props();
 
   // The gate is remounted whenever the status changes, so reading it once is right.
   // svelte-ignore state_referenced_locally
-  let mode = $state<'password' | 'recovery' | 'unlock' | 'forgot'>(status === 'none' ? 'password' : 'unlock');
+  // 'notice' is the warning after the vault opened as an older or changed file (see `found`).
+  let mode = $state<'password' | 'recovery' | 'unlock' | 'forgot' | 'notice'>(status === 'none' ? 'password' : 'unlock');
+  let found = $state<Opened>('open');
   let password = $state('');
   let confirm = $state('');
   let recoveryIn = $state('');
@@ -18,7 +20,7 @@
 
   const setting = $derived(mode === 'password' || mode === 'forgot');
   const ready = $derived(
-    mode === 'unlock' ? !!password : setting ? strength.ok && password === confirm && (mode === 'password' || !!recoveryIn.trim()) : saved,
+    mode === 'notice' ? true : mode === 'unlock' ? !!password : setting ? strength.ok && password === confirm && (mode === 'password' || !!recoveryIn.trim()) : saved,
   );
   const words = ['Too easy to guess', 'Too easy to guess', 'Still weak', 'Good', 'Strong'];
 
@@ -39,9 +41,13 @@
       if (mode === 'password') {
         recoveryOut = await engine.create(password);
         mode = 'recovery';
-      } else {
-        await (mode === 'unlock' ? engine.unlock(password) : engine.recover(recoveryIn, password));
+      } else if (mode === 'notice') {
+        await engine.vaultAccept();
         onOpen();
+      } else {
+        found = await (mode === 'unlock' ? engine.unlock(password) : engine.recover(recoveryIn, password));
+        if (found === 'open') onOpen();
+        else mode = 'notice';
       }
       password = confirm = '';
     } catch (e) {
@@ -52,6 +58,11 @@
   function swap(m: typeof mode) {
     mode = m;
     password = confirm = err = '';
+  }
+  // The warning's other answer: lock the vault again and leave the file as it is.
+  async function back() {
+    await engine.lock();
+    swap('unlock');
   }
   const enter = (e: KeyboardEvent) => e.key === 'Enter' && go();
 </script>
@@ -77,6 +88,22 @@
       <div class="label">Vault locked</div>
       <h1>Welcome <em class="s">back.</em></h1>
       <p class="lead">Type your vault password to open the vault.</p>
+    {:else if mode === 'notice' && found === 'older'}
+      <div class="label">Check this first</div>
+      <h1>This is an <em class="s">older</em> vault file.</h1>
+      <p class="lead">
+        This PC last saved a newer version of your vault than the file that is here now, so keys you found since then may be missing. It happens
+        when a backup or a sync tool puts an old file back.
+      </p>
+      <p class="lead">If that was you, open it. If not, lock it and put the newer file back first.</p>
+    {:else if mode === 'notice'}
+      <div class="label">Check this first</div>
+      <h1>This vault file was <em class="s">changed.</em></h1>
+      <p class="lead">
+        The list of keys in the file is not the one VanityVault last saved. A key may have been removed, or another program has written to the
+        file. The keys that are here are intact and still yours.
+      </p>
+      <p class="lead">Open it to carry on with these keys, or lock it and put back a copy you trust.</p>
     {:else}
       <div class="label">Recovery</div>
       <h1>Open it with your recovery <em class="s">key.</em></h1>
@@ -86,7 +113,7 @@
       <input class="in mono" bind:value={recoveryIn} placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX" spellcheck="false" autofocus />
     {/if}
 
-    {#if mode !== 'recovery'}
+    {#if mode !== 'recovery' && mode !== 'notice'}
       <!-- svelte-ignore a11y_autofocus -->
       <input
         class="in"
@@ -110,7 +137,8 @@
     {#if err}<div class="hint bad">{err}</div>{/if}
 
     <button class="btn pri" disabled={!ready || busy} onclick={go}>
-      {#if busy}{mode === 'unlock' ? 'Unlocking' : 'Locking it in'}<span class="dots"></span>
+      {#if busy}{mode === 'unlock' ? 'Unlocking' : mode === 'notice' ? 'Opening' : 'Locking it in'}<span class="dots"></span>
+      {:else if mode === 'notice'}Open anyway
       {:else if mode === 'password'}Create vault
       {:else if mode === 'recovery'}Continue
       {:else if mode === 'unlock'}Unlock
@@ -119,6 +147,7 @@
 
     {#if mode === 'unlock'}<button class="link" onclick={() => swap('forgot')}>Forgot it? Use your vault recovery key</button>{/if}
     {#if mode === 'forgot'}<button class="link" onclick={() => swap('unlock')}>Back to password</button>{/if}
+    {#if mode === 'notice'}<button class="link" onclick={back}>Lock it again</button>{/if}
   </div>
 </div>
 

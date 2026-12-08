@@ -23,7 +23,7 @@ use zeroize::Zeroizing;
 use crate::gpu::Gpu;
 use crate::list::{Packed, Words};
 use crate::pattern::Pattern;
-use crate::vault::{self, Entry, EntryView, Strength, Vault};
+use crate::vault::{self, Entry, EntryView, Opened, Strength, Vault};
 
 pub type SharedVault = Arc<Mutex<Vault>>;
 
@@ -437,24 +437,40 @@ pub fn vault_status(vault: State<SharedVault>) -> &'static str {
 
 #[tauri::command]
 pub fn password_check(password: String) -> Strength {
+    let password = Zeroizing::new(password);
     vault::strength(&password)
 }
 
+// Every command that takes a password or a recovery key wraps it in `Zeroizing` first, so the
+// core's copy is wiped from memory when the command is done. (The copy in the window, where it
+// was typed, is the web view's and can't be wiped from here.)
+//
 // The three commands below run the slow password step, so they stay off the UI thread.
 
 #[tauri::command(async)]
 pub fn vault_create(vault: State<SharedVault>, password: String) -> Result<String, String> {
+    let password = Zeroizing::new(password);
     vault.lock().unwrap().create(&password, vault::DEFAULT_KDF)
 }
 
+/// Opens the vault. `Older` and `Changed` are warnings for the user, answered with
+/// `vault_accept` or `vault_lock`.
 #[tauri::command(async)]
-pub fn vault_unlock(vault: State<SharedVault>, password: String) -> Result<(), String> {
+pub fn vault_unlock(vault: State<SharedVault>, password: String) -> Result<Opened, String> {
+    let password = Zeroizing::new(password);
     vault.lock().unwrap().unlock(&password)
 }
 
 #[tauri::command(async)]
-pub fn vault_recover(vault: State<SharedVault>, recovery_key: String, password: String) -> Result<(), String> {
+pub fn vault_recover(vault: State<SharedVault>, recovery_key: String, password: String) -> Result<Opened, String> {
+    let (recovery_key, password) = (Zeroizing::new(recovery_key), Zeroizing::new(password));
     vault.lock().unwrap().recover(&recovery_key, &password, vault::DEFAULT_KDF)
+}
+
+/// "Open anyway", after an `Older` or `Changed` warning.
+#[tauri::command(async)]
+pub fn vault_accept(vault: State<SharedVault>) -> Result<(), String> {
+    vault.lock().unwrap().accept()
 }
 
 /// Locking the vault also drops the backup session, which holds opened keys of its own.
@@ -468,6 +484,7 @@ pub fn vault_lock(engine: State<Engine>, vault: State<SharedVault>, backup: Stat
 /// Checks the vault password without changing anything (the first step of "delete everything").
 #[tauri::command(async)]
 pub fn vault_check(vault: State<SharedVault>, password: String) -> Result<(), String> {
+    let password = Zeroizing::new(password);
     vault.lock().unwrap().check(&password)
 }
 
@@ -475,6 +492,7 @@ pub fn vault_check(vault: State<SharedVault>, password: String) -> Result<(), St
 /// the vault file. The VanityCloud account is deleted before this, by the UI, through the backup.
 #[tauri::command(async)]
 pub fn vault_destroy(engine: State<Engine>, vault: State<SharedVault>, backup: State<crate::backup::SharedBackup>, password: String) -> Result<(), String> {
+    let password = Zeroizing::new(password);
     vault.lock().unwrap().check(&password)?;
     engine.stop();
     backup.lock().unwrap().forget();

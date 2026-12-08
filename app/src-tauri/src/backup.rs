@@ -540,6 +540,7 @@ fn remember(backup: &State<SharedBackup>, vault: &State<SharedVault>) {
 /// (sign in, or the VanityCloud recovery key) instead of into a second account.
 #[tauri::command(async)]
 pub fn backup_register(backup: State<SharedBackup>, vault: State<SharedVault>, username: String, password: String) -> Result<String, String> {
+    let password = Zeroizing::new(password);
     let known = vault.lock().unwrap().cloud_account();
     if let Some(known) = known {
         return Err(format!("This vault already has a VanityCloud account: {known}. Sign in to it, or use its VanityCloud recovery key."));
@@ -551,6 +552,7 @@ pub fn backup_register(backup: State<SharedBackup>, vault: State<SharedVault>, u
 
 #[tauri::command(async)]
 pub fn backup_login(backup: State<SharedBackup>, vault: State<SharedVault>, username: String, password: String) -> Result<(), String> {
+    let password = Zeroizing::new(password);
     backup.lock().unwrap().login(&username, &password)?;
     remember(&backup, &vault);
     Ok(())
@@ -558,6 +560,7 @@ pub fn backup_login(backup: State<SharedBackup>, vault: State<SharedVault>, user
 
 #[tauri::command(async)]
 pub fn backup_recover(backup: State<SharedBackup>, vault: State<SharedVault>, username: String, recovery_key: String, password: String) -> Result<(), String> {
+    let (recovery_key, password) = (Zeroizing::new(recovery_key), Zeroizing::new(password));
     backup.lock().unwrap().recover(&username, &recovery_key, &password, vault::DEFAULT_KDF)?;
     remember(&backup, &vault);
     Ok(())
@@ -614,11 +617,13 @@ pub fn backup_remove(backup: State<SharedBackup>, addresses: Vec<String>) -> Res
 
 #[tauri::command(async)]
 pub fn backup_password(backup: State<SharedBackup>, current: String, password: String) -> Result<(), String> {
+    let (current, password) = (Zeroizing::new(current), Zeroizing::new(password));
     backup.lock().unwrap().change_password(&current, &password, vault::DEFAULT_KDF)
 }
 
 #[tauri::command(async)]
 pub fn backup_delete_account(backup: State<SharedBackup>, vault: State<SharedVault>, password: String) -> Result<(), String> {
+    let password = Zeroizing::new(password);
     backup.lock().unwrap().delete_account(&password)?;
     let _ = vault.lock().unwrap().set_cloud_account(None);
     Ok(())

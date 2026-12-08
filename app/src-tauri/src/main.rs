@@ -15,7 +15,10 @@ fn main() {
     tauri::Builder::default()
         .setup(|app| {
             let path = app.path().app_local_data_dir()?.join("vault.json");
-            app.manage::<engine::SharedVault>(Arc::new(Mutex::new(vault::Vault::new(path))));
+            // The vault's last save counter is remembered in the roaming folder, away from the
+            // vault file, so an old vault file that comes back is noticed (see vault.rs).
+            let seen = app.path().app_data_dir()?.join("seen.json");
+            app.manage::<engine::SharedVault>(Arc::new(Mutex::new(vault::Vault::new(path).remembering(seen))));
             // The backup asks before every request it sends (backup::Asking).
             let ask = backup::SharedAsk::default();
             app.manage(ask.clone());
@@ -35,6 +38,7 @@ fn main() {
             engine::vault_status,
             engine::vault_create,
             engine::vault_unlock,
+            engine::vault_accept,
             engine::vault_recover,
             engine::vault_lock,
             engine::vault_list,

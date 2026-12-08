@@ -26,8 +26,8 @@ To double-check your download, run this in PowerShell. The hash should match the
 page, and the signature should say `Valid`:
 
 ```powershell
-Get-FileHash .\VanityVault_0.3.1_x64-setup.exe
-Get-AuthenticodeSignature .\VanityVault_0.3.1_x64-setup.exe | Format-List
+Get-FileHash .\VanityVault_0.3.2_x64-setup.exe
+Get-AuthenticodeSignature .\VanityVault_0.3.2_x64-setup.exe | Format-List
 ```
 
 ## How your keys stay safe
@@ -46,6 +46,10 @@ Get-AuthenticodeSignature .\VanityVault_0.3.1_x64-setup.exe | Format-List
 - **A key only leaves the vault on purpose.** Showing a secret key, copying it or saving it as a
   file asks for your vault password again, every time, and the vault locks itself after 15 minutes
   without use. A saved key file is plain text: from then on, keeping it safe is up to you.
+- **A swapped vault file is noticed.** Every save seals a counter and a fingerprint of the key list
+  into the vault file, and the PC remembers the last counter in another folder. If a key is cut out
+  of the file, or an older copy of the file comes back, the app says so when you open it. It warns
+  and lets you decide; it can't stop someone who controls the PC.
 - **An online backup nobody else can read.** VanityCloud, the optional free backup, has its own
   VanityCloud password and VanityCloud recovery key. Each key is locked on your PC before it is
   uploaded, so the server only ever gets locked boxes and a sign-in proof that opens nothing. The app
@@ -63,7 +67,7 @@ carries that exe as `VanityVault_<version>_unsigned.exe`. With the
 [GitHub CLI](https://cli.github.com):
 
 ```sh
-gh attestation verify VanityVault_0.3.1_unsigned.exe --repo tedkj/vanityvault
+gh attestation verify VanityVault_0.3.2_unsigned.exe --repo tedkj/vanityvault
 ```
 
 The installer holds the same exe with a code signature added, and nothing else changed. Windows can
@@ -71,7 +75,7 @@ show that: the hash below leaves the signature out, so it is the same for the un
 the `VanityVault.exe` you installed.
 
 ```powershell
-(Get-AppLockerFileInformation .\VanityVault_0.3.1_unsigned.exe).Hash
+(Get-AppLockerFileInformation .\VanityVault_0.3.2_unsigned.exe).Hash
 (Get-AppLockerFileInformation "$env:LOCALAPPDATA\Programs\VanityVault\VanityVault.exe").Hash
 ```
 
