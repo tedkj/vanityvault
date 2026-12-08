@@ -21,6 +21,10 @@
   let current = $state('');
   let recoveryIn = $state('');
   let recoveryOut = $state('');
+  // The vault password, asked whenever an account is tied to this vault or the tie is cut: a new
+  // account, an account the vault does not remember yet, and forgetting the remembered one.
+  let vaultPw = $state('');
+  const tying = $derived(mode === 'create' || ((mode === 'signin' || mode === 'forgot') && name.trim().toLowerCase() !== cloud.remembered));
   let agreed = $state(false);
   let saved = $state(false);
   let strength = $state<Strength>({ score: 0, ok: false, hint: '' });
@@ -64,7 +68,7 @@
     if (!cloud.signedIn) panel = '';
   }
   function clear() {
-    password = confirm = current = recoveryIn = err = note = '';
+    password = confirm = current = recoveryIn = vaultPw = err = note = '';
     agreed = false;
   }
   function go(m: Mode) {
@@ -86,9 +90,10 @@
   };
   const forget = () =>
     run('form', async () => {
-      await engine.backupForget();
+      await engine.backupForget(vaultPw);
       await sync();
       forgetting = false;
+      vaultPw = '';
       name = '';
       note = 'Forgotten on this PC. You can make a new VanityCloud account. If the old one still exists, it deletes itself after 24 months without a sign-in.';
     });
@@ -112,14 +117,14 @@
 
   const create = () =>
     run('form', async () => {
-      recoveryOut = await engine.backupRegister(name, password);
-      password = confirm = '';
+      recoveryOut = await engine.backupRegister(name, password, vaultPw);
+      password = confirm = vaultPw = '';
       saved = false;
       mode = 'recovery';
     });
   const enter = () =>
     run('form', async () => {
-      await (mode === 'forgot' ? engine.backupRecover(name, recoveryIn, password) : engine.backupLogin(name, password));
+      await (mode === 'forgot' ? engine.backupRecover(name, recoveryIn, password, vaultPw) : engine.backupLogin(name, password, vaultPw));
       await entered();
     });
   async function entered() {
@@ -160,8 +165,9 @@
       takes signing in. If the account still exists, its keys stay in VanityCloud, locked, and the account deletes itself after 24 months without a
       sign-in. Use this when the account is already gone, or you can't get into it any more and want to start a new one.
       <div class="row">
-        <button class="btn sm danger" disabled={!!busy} onclick={forget}>Forget it</button>
-        <button class="btn sm" onclick={() => (forgetting = false)}>Keep it</button>
+        <input class="in pw" type="password" bind:value={vaultPw} placeholder="Vault password" onkeydown={onEnter(forget, !!vaultPw)} />
+        <button class="btn sm danger" disabled={!vaultPw || !!busy} onclick={forget}>Forget it</button>
+        <button class="btn sm" onclick={() => ((forgetting = false), (vaultPw = ''))}>Keep it</button>
       </div>
     </div>
   {/if}
@@ -299,6 +305,11 @@
       {:else}
         {@render newPassword(mode === 'forgot' ? 'New VanityCloud password' : 'VanityCloud password')}
       {/if}
+      {#if tying}
+        <span class="kt vault fld">Vault password</span>
+        <input class="in" type="password" bind:value={vaultPw} placeholder="Vault password" />
+        <div class="hint">Only the owner of this vault decides which account it backs up to, so this step asks for your vault password.</div>
+      {/if}
       {#if mode === 'create'}
         <label class="tick">
           <input type="checkbox" bind:checked={agreed} />
@@ -309,13 +320,13 @@
       {#if err}<div class="hint bad">{err}</div>{/if}
 
       {#if mode === 'create'}
-        <button class="btn pri" disabled={!name.trim() || !fresh || !agreed || !!busy} onclick={create}>
+        <button class="btn pri" disabled={!name.trim() || !fresh || !agreed || !vaultPw || !!busy} onclick={create}>
           {#if busy}Creating<span class="dots"></span>{:else}Create account{/if}
         </button>
         <button class="link" onclick={() => go('signin')}>I already have an account</button>
         <p class="known">One VanityCloud account per vault: this PC remembers it, so you're steered back to it if you ever forget it.</p>
       {:else if mode === 'signin'}
-        <button class="btn pri" disabled={!name.trim() || !password || !!busy} onclick={enter}>
+        <button class="btn pri" disabled={!name.trim() || !password || (tying && !vaultPw) || !!busy} onclick={enter}>
           {#if busy}Signing in<span class="dots"></span>{:else}Sign in{/if}
         </button>
         <button class="link" onclick={() => go('forgot')}>Forgot the password? Use your VanityCloud recovery key</button>
@@ -325,7 +336,7 @@
           <button class="link" onclick={() => go('create')}>Create an account instead</button>
         {/if}
       {:else}
-        <button class="btn pri" disabled={!name.trim() || !recoveryIn.trim() || !fresh || !!busy} onclick={enter}>
+        <button class="btn pri" disabled={!name.trim() || !recoveryIn.trim() || !fresh || (tying && !vaultPw) || !!busy} onclick={enter}>
           {#if busy}Setting it<span class="dots"></span>{:else}Set new password{/if}
         </button>
         <button class="link" onclick={() => go('signin')}>Back to sign in</button>
@@ -647,5 +658,14 @@
     padding-top: 22px;
     border-top: 1px solid var(--line);
     max-width: 920px;
+  }
+  .in.pw {
+    flex: 1;
+    min-width: 0;
+    height: 36px;
+    margin: 0;
+    padding: 0 14px;
+    border-radius: 10px;
+    font-size: 13.5px;
   }
 </style>

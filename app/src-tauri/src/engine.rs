@@ -544,3 +544,41 @@ pub fn vault_export(app: AppHandle, vault: State<SharedVault>, address: String, 
 pub fn vault_delete(vault: State<SharedVault>, addresses: Vec<String>) -> Result<usize, String> {
     vault.lock().unwrap().delete_many(&addresses)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_zero_seed_gives_the_known_public_key() {
+        // Widely published ed25519 value for the all-zero seed.
+        let public = SigningKey::from_bytes(&[0u8; 32]).verifying_key().to_bytes();
+        let hex: String = public.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, "3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29");
+    }
+
+    #[test]
+    fn address_round_trips_and_verify_catches_a_wrong_seed() {
+        let seed = [7u8; 32];
+        let mut out = [0u8; 44];
+        let n = address_of(&seed, &mut out);
+        let address = std::str::from_utf8(&out[..n]).unwrap();
+        assert!((43..=44).contains(&n));
+        assert!(verify(&seed, address));
+        assert!(!verify(&[8u8; 32], address));
+        assert!(!verify(&seed, "not-base58-0OIl"));
+    }
+
+    #[test]
+    fn a_plan_needs_a_pattern_or_a_list() {
+        assert!(plan("", "", false, "").is_err());
+        assert!(plan("", "", false, "ab").is_err());
+        let (pat, words) = plan("", "", false, "moon ted").unwrap();
+        assert!(pat.is_none());
+        let e = estimate(&pat, &words, 0.0);
+        assert!(e.mean == 0.0 && e.words == 2 && e.list_mean > 0.0);
+        let (pat, words) = plan("te", "", true, " ").unwrap();
+        let e = estimate(&pat, &words, 0.0);
+        assert!(e.mean > 0.0 && e.words == 0 && e.list_mean == 0.0);
+    }
+}

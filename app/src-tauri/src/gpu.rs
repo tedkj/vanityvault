@@ -288,3 +288,166 @@ impl Gpu {
         Ok(((items * K) as u64, seeds))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::list::Words;
+    use crate::pattern::ALPHABET;
+
+    /// Needs a real graphics card, so it only runs when asked for: `cargo test -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn card_agrees_with_the_cpu_and_finds_matches() {
+        let t0 = Instant::now();
+        let mut gpu = Gpu::open().expect("open");
+        println!("{} ready in {:.1}s", gpu.name, t0.elapsed().as_secs_f64());
+
+        // An ending the card will hit many times per batch: every reported seed must really match.
+        let pat = Pattern::parse("", "Zz", true).unwrap();
+        gpu.set_pattern(Some(&pat)).unwrap();
+        let mut checked = 0;
+        for _ in 0..6 {
+            let (_, seeds) = gpu.batch().unwrap();
+            for seed in seeds {
+                let public = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+                assert!(pat.matches(bs58::encode(public).into_string().as_bytes()));
+                checked += 1;
+            }
+        }
+        assert!(checked > 0);
+
+        // A start and an end together, exact case.
+        let pat = Pattern::parse("A", "b", false).unwrap();
+        gpu.set_pattern(Some(&pat)).unwrap();
+        let (_, seeds) = gpu.batch().unwrap();
+        assert!(!seeds.is_empty());
+        for seed in seeds {
+            let public = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+            assert!(pat.matches(bs58::encode(public).into_string().as_bytes()));
+        }
+
+        // The hunt list alone: every report must fit a word, and the number of reports must be
+        // what the chances predict, so the card neither invents finds nor misses them.
+        gpu.set_pattern(None).unwrap();
+        let text: String = (0..40).map(|i| format!("A{}x{} ", ALPHABET[i] as char, ALPHABET[57 - i] as char)).collect();
+        let words = Words::parse(&text, false).unwrap();
+        gpu.set_list(Some(&words.pack())).unwrap();
+        let (mut tried, mut got) = (0u64, 0u64);
+        for _ in 0..12 {
+            let (n, seeds) = gpu.batch().unwrap();
+            tried += n;
+            got += seeds.len() as u64;
+            assert!(seeds.len() < MAX_MATCHES, "too many matches in one batch to count");
+            for seed in seeds {
+                let public = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+                let address = bs58::encode(public).into_string();
+                assert!(Words::parse(&text, false).unwrap().take(address.as_bytes()).is_some(), "{address}");
+            }
+        }
+        let expected = tried as f64 / words.mean_tries();
+        println!("hunt list: {got} finds, {expected:.0} expected");
+        assert!(expected > 150.0 && (got as f64 / expected - 1.0).abs() < 0.25);
+
+        // Speed with no list, then with a full one. Neither will hit.
+        let never = Pattern::parse("zzzzzzzzzz", "zzzzzzzzzz", false).unwrap();
+        gpu.set_pattern(Some(&never)).unwrap();
+        gpu.set_list(None).unwrap();
+        let speed = |gpu: &mut Gpu| {
+            for _ in 0..12 {
+                gpu.batch().unwrap();
+            }
+            let (t1, mut tried) = (Instant::now(), 0u64);
+            while t1.elapsed().as_secs() < 5 {
+                tried += gpu.batch().unwrap().0;
+            }
+            tried as f64 / t1.elapsed().as_secs_f64() / 1e6
+        };
+        let plain = speed(&mut gpu);
+        let mut big = String::new();
+        for i in 0..5000usize {
+            // Six characters with all-different first and last three, like a real mixed list.
+            let c = |n: usize, k: u32| ALPHABET[(n / 58usize.pow(k)) % 58] as char;
+            let (x, y) = (i * 39 + 7, i * 17 + 5);
+            big.push_str(&format!("{}{}{}{}{}{} ", c(x, 0), c(x, 1), c(x, 2), c(y, 0), c(y, 1), c(y, 2)));
+        }
+        let big = Words::parse(&big, false).unwrap();
+        assert_eq!(big.len(), 5000);
+        gpu.set_list(Some(&big.pack())).unwrap();
+        let listed = speed(&mut gpu);
+        println!("{plain:.1} million keys a second, {listed:.1} with 5000 words ({:+.1}%), {} items per batch", (listed / plain - 1.0) * 100.0, gpu.items);
+    }
+
+    /// The card must compare the longest words in full. No real hunt finds a word of the full length
+    /// in a test's time, so this one swaps the table's character codes for four coarse groups:
+    /// every address character counts as one of four, and a word of n characters is hit about once in
+    /// 4^n keys per end. Every report must be a hit by the processor's rules for the same table,
+    /// and the number of reports must be what the chances predict.
+    #[test]
+    #[ignore]
+    fn card_compares_the_longest_words_in_full() {
+        let mut gpu = Gpu::open().expect("open");
+        gpu.set_pattern(None).unwrap();
+        let n = crate::pattern::MAX_LEN;
+        // Words written with the characters 1 to 4, whose codes are 0 to 3.
+        let mut x = 0x2545F4914F6CDD1Du64;
+        let mut text = String::new();
+        // Two thousand different words: at 10 characters, random ones would repeat.
+        let mut seen = std::collections::HashSet::new();
+        while seen.len() < 2000 {
+            let mut w = String::new();
+            for _ in 0..n {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                w.push(ALPHABET[(x % 4) as usize] as char);
+            }
+            if seen.insert(w.clone()) {
+                text.push_str(&w);
+                text.push(' ');
+            }
+        }
+        let words = Words::parse(&text, false).unwrap();
+        // Two thousand words over 64 three-character starts: long runs that share a start.
+        assert_eq!(words.len(), 2000);
+        let mut packed = words.pack();
+        for (i, &c) in ALPHABET.iter().enumerate() {
+            packed.data[c as usize] = (i % 4) as u32;
+        }
+        gpu.set_list(Some(&packed)).unwrap();
+
+        // The chance of each group: at the first character from the real spread of first
+        // characters, elsewhere from how many of the 58 characters fall in the group.
+        let mut first = [0f64; 4];
+        let mut later = [0f64; 4];
+        for (i, &c) in ALPHABET.iter().enumerate() {
+            first[i % 4] += 1.0 / Pattern { start: vec![c], end: vec![], any_case: false }.mean_tries();
+            later[i % 4] += 1.0 / 58.0;
+        }
+        let group = |c: u8| ALPHABET.iter().position(|&a| a == c).unwrap() % 4;
+        let mut chance = 0.0;
+        for w in text.split_whitespace() {
+            let b = w.as_bytes();
+            chance += b.iter().map(|&c| later[group(c)]).product::<f64>();
+            chance += first[group(b[0])] * b[1..].iter().map(|&c| later[group(c)]).product::<f64>();
+        }
+
+        let (mut tried, mut got) = (0u64, 0u64);
+        while (tried as f64) * chance < 3000.0 {
+            // Small batches, or one batch holds more finds than the card can report.
+            gpu.items = ITEMS_MIN;
+            let (k, seeds) = gpu.batch().unwrap();
+            tried += k;
+            got += seeds.len() as u64;
+            assert!(seeds.len() < MAX_MATCHES, "too many matches in one batch to count");
+            for seed in seeds {
+                let public = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+                let address = bs58::encode(public).into_string();
+                assert!(packed.hit(address.as_bytes()), "{address}");
+            }
+        }
+        let expected = tried as f64 * chance;
+        println!("words of {n}: {got} finds, {expected:.0} expected, {tried} keys");
+        assert!((got as f64 / expected - 1.0).abs() < 0.1);
+    }
+}

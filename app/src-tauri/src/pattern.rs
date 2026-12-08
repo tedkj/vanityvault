@@ -114,3 +114,57 @@ fn p_first(c: u8) -> f64 {
     }
     total / n256
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_the_four_missing_characters() {
+        for bad in ["0", "O", "I", "l", "te d", "é"] {
+            assert!(Pattern::parse(bad, "", false).is_err(), "{bad}");
+            assert!(Pattern::parse("", bad, false).is_err(), "{bad}");
+        }
+        assert!(Pattern::parse("", "", false).is_err());
+        // With any case, "l" can match "L" and "O" can match "o".
+        assert!(Pattern::parse("l", "", true).is_ok());
+        assert!(Pattern::parse("O", "", true).is_ok());
+        assert!(Pattern::parse("0", "", true).is_err());
+    }
+
+    #[test]
+    fn first_character_chances_add_up() {
+        let sum: f64 = ALPHABET.iter().map(|&c| p_first(c)).sum();
+        // Everything except the tiny share of addresses that start with '1' or are shorter than 43.
+        assert!((sum - 1.0).abs() < 0.002, "{sum}");
+        // A lowercase first letter needs the rare 43-character form: about 1 in 999.
+        assert!((1.0 / p_first(b't') - 999.3).abs() < 0.5);
+        // A low first character is about 1 in 17.
+        assert!((1.0 / p_first(b'A') - 16.94).abs() < 0.05);
+    }
+
+    #[test]
+    fn mean_tries_known_values() {
+        let m = |s: &str, e: &str, any: bool| Pattern::parse(s, e, any).unwrap().mean_tries();
+        assert!((m("", "ted", false) - 58f64.powi(3)).abs() < 1.0);
+        assert!((m("ted", "", false) / (999.3 * 58.0 * 58.0) - 1.0).abs() < 0.01);
+        // Any case: T/t is 2 of the rare kind, e and d have two variants each.
+        assert!((m("ted", "", true) / (999.3 / 2.0 * 29.0 * 29.0) - 1.0).abs() < 0.01);
+        // Both ends at once multiply.
+        assert!((m("te", "kj", false) / (999.3 * 58.0 * 58.0 * 58.0) - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn matching() {
+        let p = Pattern::parse("ted", "", false).unwrap();
+        assert!(p.matches(b"tedXYZ"));
+        assert!(!p.matches(b"TedXYZ"));
+        let p = Pattern::parse("", "ted", true).unwrap();
+        assert!(p.matches(b"XYZTeD"));
+        assert!(!p.matches(b"ted123"));
+        let p = Pattern::parse("te", "kj", false).unwrap();
+        assert!(p.matches(b"teXYZkj"));
+        assert!(!p.matches(b"teXYZkJ"));
+        assert!(!p.matches(b"tkj"));
+    }
+}

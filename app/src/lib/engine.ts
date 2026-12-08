@@ -79,12 +79,17 @@ const real = {
   // The online backup. Passwords go to the core, which locks everything before it is sent.
   backupStatus: () => invoke<BackupStatus>('backup_status'),
   // Returns the recovery key, which is shown once.
-  backupRegister: (username: string, password: string) => invoke<string>('backup_register', { username, password }),
-  backupLogin: (username: string, password: string) => invoke<void>('backup_login', { username, password }),
-  backupRecover: (username: string, recoveryKey: string, password: string) => invoke<void>('backup_recover', { username, recoveryKey, password }),
+  // Tying an account to this vault takes the vault password too: making one, forgetting one, and
+  // signing in to another account than the vault remembers (there it may be left empty).
+  backupRegister: (username: string, password: string, vaultPassword: string) =>
+    invoke<string>('backup_register', { username, password, vaultPassword }),
+  backupLogin: (username: string, password: string, vaultPassword: string) =>
+    invoke<void>('backup_login', { username, password, vaultPassword }),
+  backupRecover: (username: string, recoveryKey: string, password: string, vaultPassword: string) =>
+    invoke<void>('backup_recover', { username, recoveryKey, password, vaultPassword }),
   backupLogout: () => invoke<void>('backup_logout'),
   // Forgets the remembered account on this PC, for when it no longer exists. Nothing is sent.
-  backupForget: () => invoke<void>('backup_forget'),
+  backupForget: (vaultPassword: string) => invoke<void>('backup_forget', { vaultPassword }),
   backupList: () => invoke<BackupListing>('backup_list'),
   backupUpload: (addresses: string[]) => invoke<number>('backup_upload', { addresses }),
   // Backs up whatever the vault has that the backup doesn't (for automatic backup of new finds).

@@ -279,3 +279,99 @@ impl Packed {
         false
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pattern::ALPHABET;
+
+    #[test]
+    fn parsing_rules() {
+        let w = Words::parse("moon, ted\nTED  moon;sun", false).unwrap();
+        assert_eq!(w.len(), 4);
+        assert_eq!(Words::parse("moon ted TED Moon", true).unwrap().len(), 2);
+        assert!(Words::parse("ab", false).err().unwrap().contains("at least 3"));
+        assert!(Words::parse("sol0", false).err().unwrap().contains("sol0"));
+        assert!(Words::parse(&"a".repeat(pattern::MAX_LEN), false).is_ok());
+        assert!(Words::parse(&"a".repeat(pattern::MAX_LEN + 1), false).is_err());
+        assert_eq!(Words::parse("  \n ", false).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn take_ticks_words_off_one_end_at_a_time() {
+        let mut w = Words::parse("ted teddy moon", false).unwrap();
+        let t = w.take(b"teddyXXXXXXXXXXXXXXXXXXXXXmoon").unwrap();
+        assert!((t.start_len, t.end_len, t.fresh) == (5, 4, true));
+        // The same again fits, but brings nothing new.
+        assert!(!w.take(b"teddyXXXXXXXXXXXXXXXXXXXXXmoon").unwrap().fresh);
+        assert!(w.take(b"XXXXXXXXXXXXXXXXXXXXXXXXXXXXXX").is_none());
+        // "ted" is still wanted at the end, "moon" at the start.
+        assert!(w.take(b"moonXXXXXXXXXXXXXXXXXXXXXXXted").unwrap().fresh);
+        assert!(!w.done());
+        assert!(w.take(b"XXXXXXXXXXXXXXXXXXXXXXXXXteddy").unwrap().fresh);
+        assert!(w.done());
+        assert_eq!(w.mean_tries(), 0.0);
+    }
+
+    #[test]
+    fn mean_tries_adds_up_the_chances() {
+        let w = Words::parse("ted", false).unwrap();
+        let (s, e) = (999.3 * 58.0 * 58.0, 58f64.powi(3));
+        assert!((w.mean_tries() / (1.0 / (1.0 / s + 1.0 / e)) - 1.0).abs() < 0.01);
+    }
+
+    /// The packed table must agree with plain comparison on every address, for both case modes.
+    #[test]
+    fn packed_table_agrees_with_plain_comparison() {
+        // A small fixed generator, so the test is the same on every run.
+        let mut x = 0x9E3779B97F4A7C15u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let letters = b"abAB12";
+        for any_case in [false, true] {
+            let mut text = String::new();
+            for _ in 0..4000 {
+                let n = 3 + (next() % (pattern::MAX_LEN as u64 - 2)) as usize;
+                let word: String = (0..n).map(|_| letters[(next() % 6) as usize] as char).collect();
+                text.push_str(&word);
+                text.push(' ');
+            }
+            let mut words = Words::parse(&text, any_case).unwrap();
+            let (mut hits, mut finds) = (0, 0);
+            let mut packed = words.pack();
+            for round in 0..60_000 {
+                // Addresses over a small alphabet, so short and long words both get hit.
+                let len = 43 + (next() % 2) as usize;
+                let pool: &[u8] = if round % 3 == 0 { ALPHABET } else { letters };
+                let addr: Vec<u8> = (0..len).map(|_| pool[(next() % pool.len() as u64) as usize]).collect();
+                let fast = packed.hit(&addr);
+                let fresh = words.take(&addr).is_some_and(|t| t.fresh);
+                assert_eq!(fast, fresh, "{any_case} {}", String::from_utf8_lossy(&addr));
+                if fresh {
+                    packed = words.pack();
+                }
+                hits += fast as u32;
+                finds += fresh as u32;
+            }
+            assert!(hits > 100 && hits == finds, "{hits}");
+        }
+    }
+
+    #[test]
+    fn soon_counts_the_finds_that_come_early() {
+        // Three-letter words turn up at both ends almost at once; ten-letter words never do.
+        let short = Words::parse("abc def ghj kmn", false).unwrap();
+        assert!((short.soon(1e12) - 8.0).abs() < 1e-6);
+        let long = Words::parse("abcdefghjk mnpqrstuvw", false).unwrap();
+        assert!(long.soon(1e9) < 1e-6);
+        // Halfway: after as many tries as an end takes on average, 63% of ends are found.
+        let one = Words::parse("abcd", false).unwrap();
+        let end = 58f64.powi(4);
+        assert!(one.soon(end) > 0.63 && one.soon(end) < 0.75);
+        assert_eq!(one.soon(0.0), 0.0);
+    }
+}

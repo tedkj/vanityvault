@@ -689,3 +689,391 @@ impl Vault {
         Ok(gone.len())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FAST: Kdf = Kdf { m_kib: 64, t: 1, p: 1 };
+    const PW: &str = "plum-Trombone-41-glacier-kite";
+
+    /// A scratch folder inside the build output, so tests never touch the real profile or %TEMP%.
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("test-vaults").join(name);
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn vault(&self) -> Vault {
+            Vault::new(self.0.join("vault.json"))
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn entry(seed_byte: u8) -> Entry {
+        let seed = Zeroizing::new([seed_byte; 32]);
+        let public = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+        let view = EntryView { address: bs58::encode(public).into_string(), prefix_len: 3, suffix_len: 0, tries: 42, at: 1_700_000_000_000 };
+        Entry { view, seed }
+    }
+
+    #[test]
+    fn round_trip_and_wrong_password() {
+        let s = Scratch::new("round-trip");
+        let mut v = s.vault();
+        assert_eq!(v.status(), "none");
+        v.create(PW, FAST).unwrap();
+        assert_eq!(v.status(), "open");
+        let e = entry(7);
+        let (address, secret) = (e.view.address.clone(), bs58::encode(&e.keypair()[..]).into_string());
+        v.add(e).unwrap();
+        v.add(entry(9)).unwrap();
+        v.lock();
+        assert_eq!(v.status(), "locked");
+        assert!(v.list().is_empty());
+        assert!(v.secret_base58(&address).is_err());
+
+        let mut v = s.vault();
+        assert_eq!(v.unlock("plum-Trombone-41-glacier-kitf").unwrap_err(), "Wrong password.");
+        v.unlock(PW).unwrap();
+        assert_eq!(v.list().len(), 2);
+        assert_eq!(v.list()[1].address, address);
+        assert_eq!(v.secret_base58(&address).unwrap(), secret);
+    }
+
+    #[test]
+    fn the_file_shows_nothing_readable() {
+        let s = Scratch::new("opaque");
+        let mut v = s.vault();
+        v.create(PW, FAST).unwrap();
+        let e = entry(7);
+        let address = e.view.address.clone();
+        let secret = v.add(e).and_then(|_| v.secret_base58(&address)).unwrap();
+        let text = fs::read_to_string(s.0.join("vault.json")).unwrap();
+        for needle in [address.as_str(), secret.as_str(), &B64.encode([7u8; 32]), &hex(&[7u8; 32]), PW] {
+            assert!(!text.contains(needle), "the vault file leaks {needle}");
+        }
+    }
+
+    #[test]
+    fn recovery_key_sets_a_new_password() {
+        let s = Scratch::new("recovery");
+        let mut v = s.vault();
+        let recovery = v.create(PW, FAST).unwrap();
+        assert_eq!(recovery.len(), 39, "{recovery}");
+        v.add(entry(7)).unwrap();
+
+        let mut v = s.vault();
+        let new_pw = "walrus-Lantern-88-orbit-fig";
+        assert!(v.recover("AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA", new_pw, FAST).is_err());
+        assert!(v.recover("nonsense", new_pw, FAST).is_err());
+        assert!(v.recover(&recovery, "abc", FAST).is_err());
+        v.recover(&recovery.to_lowercase().replace('-', " "), new_pw, FAST).unwrap();
+        assert_eq!(v.list().len(), 1);
+
+        let mut v = s.vault();
+        assert!(v.unlock(PW).is_err());
+        v.unlock(new_pw).unwrap();
+        assert_eq!(v.list().len(), 1);
+    }
+
+    #[test]
+    fn tampering_is_caught() {
+        let s = Scratch::new("tamper");
+        let mut v = s.vault();
+        v.create(PW, FAST).unwrap();
+        v.add(entry(7)).unwrap();
+        v.add(entry(9)).unwrap();
+        let path = s.0.join("vault.json");
+        let mut file: VaultFile = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        // Swap the two encrypted blobs but keep their ids: each is tied to its own id.
+        let (a, b) = (file.entries[0].sealed.clone(), file.entries[1].sealed.clone());
+        file.entries[0].sealed = b;
+        file.entries[1].sealed = a;
+        fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+        assert!(s.vault().unlock(PW).unwrap_err().contains("damaged"));
+    }
+
+    #[test]
+    fn export_writes_a_solana_keypair_file_once() {
+        let s = Scratch::new("export");
+        let mut v = s.vault();
+        v.create(PW, FAST).unwrap();
+        let e = entry(7);
+        let address = e.view.address.clone();
+        v.add(e).unwrap();
+        let path = v.export_json(&address, &s.0).unwrap();
+        let bytes: Vec<u8> = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(bytes.len(), 64);
+        assert_eq!(&bytes[..32], &[7u8; 32]);
+        assert_eq!(bs58::encode(&bytes[32..]).into_string(), address);
+        assert!(v.export_json(&address, &s.0).unwrap_err().contains("already exists"));
+    }
+
+    #[test]
+    fn delete_and_weak_passwords() {
+        let s = Scratch::new("delete");
+        let mut v = s.vault();
+        assert!(v.create("password1", FAST).is_err());
+        assert_eq!(v.status(), "none");
+        v.create(PW, FAST).unwrap();
+        assert!(v.create(PW, FAST).is_err());
+        let e = entry(7);
+        let address = e.view.address.clone();
+        v.add(e).unwrap();
+        assert_eq!(v.delete_many(&[address.clone()]).unwrap(), 1);
+        assert!(v.delete_many(&[address.clone()]).is_err());
+        let mut v = s.vault();
+        v.unlock(PW).unwrap();
+        assert!(v.list().is_empty());
+    }
+
+    #[test]
+    fn the_vault_remembers_its_cloud_account_locked() {
+        let s = Scratch::new("cloud-account");
+        let mut v = s.vault();
+        v.create(PW, FAST).unwrap();
+        assert_eq!(v.cloud_account(), None);
+        v.set_cloud_account(Some("ted.vault.test")).unwrap();
+        // Not readable in the file, and back after a lock and an unlock.
+        assert!(!fs::read_to_string(s.0.join("vault.json")).unwrap().contains("ted.vault.test"));
+        let mut v = s.vault();
+        assert_eq!(v.cloud_account(), None);
+        v.unlock(PW).unwrap();
+        assert_eq!(v.cloud_account().as_deref(), Some("ted.vault.test"));
+        v.set_cloud_account(None).unwrap();
+        let mut v = s.vault();
+        v.unlock(PW).unwrap();
+        assert_eq!(v.cloud_account(), None);
+    }
+
+    #[test]
+    fn delete_many_takes_all_or_nothing() {
+        let s = Scratch::new("delete-many");
+        let mut v = s.vault();
+        v.create(PW, FAST).unwrap();
+        let es: Vec<Entry> = (1..=3).map(entry).collect();
+        let a: Vec<String> = es.iter().map(|e| e.view.address.clone()).collect();
+        for e in es {
+            v.add(e).unwrap();
+        }
+        // One address that isn't there: nothing goes.
+        assert!(v.delete_many(&[a[0].clone(), "nope".into()]).is_err());
+        assert_eq!(v.list().len(), 3);
+        assert_eq!(v.delete_many(&[a[0].clone(), a[2].clone()]).unwrap(), 2);
+        let mut v = s.vault();
+        v.unlock(PW).unwrap();
+        let left: Vec<String> = v.list().into_iter().map(|e| e.address).collect();
+        assert_eq!(left, vec![a[1].clone()]);
+    }
+
+    #[test]
+    fn destroy_needs_the_password_and_removes_the_file() {
+        let dir = Scratch::new("destroy");
+        let mut v = dir.vault();
+        v.create(PW, FAST).unwrap();
+        assert!(v.check("not the password").is_err());
+        assert!(v.destroy("not the password").is_err());
+        assert_eq!(v.status(), "open");
+        v.check(PW).unwrap();
+        v.destroy(PW).unwrap();
+        assert_eq!(v.status(), "none");
+        v.create(PW, FAST).unwrap();
+    }
+
+    /// How many keys the file on disk holds, read by a second vault object.
+    fn on_disk(s: &Scratch) -> usize {
+        let mut other = s.vault();
+        other.unlock(PW).unwrap();
+        other.list().len()
+    }
+
+    #[test]
+    fn a_burst_of_finds_is_few_writes_and_loses_nothing() {
+        let s = Scratch::new("burst");
+        let mut v = s.vault();
+        v.create(PW, FAST).unwrap();
+        // A lone find is written at once.
+        v.add_soon(entry(1)).unwrap();
+        assert_eq!(on_disk(&s), 1);
+        // A burst right after it waits: all in the open vault, none of them in the file yet.
+        for i in 2..=200 {
+            v.add_soon(entry(i)).unwrap();
+        }
+        assert_eq!(v.list().len(), 200);
+        assert_eq!(on_disk(&s), 1);
+        // Too early for the timed save, so still nothing.
+        v.save_due().unwrap();
+        assert_eq!(on_disk(&s), 1);
+        // Once the gap has passed, one save writes them all.
+        std::thread::sleep(SAVE_GAP + Duration::from_millis(100));
+        v.save_due().unwrap();
+        assert_eq!(on_disk(&s), 200);
+        // The same key again is not added twice.
+        v.add_soon(entry(7)).unwrap();
+        assert_eq!(v.list().len(), 200);
+        // Waiting keys go out with any other change to the vault...
+        v.add_soon(entry(201)).unwrap();
+        assert_eq!(on_disk(&s), 200);
+        v.add(entry(202)).unwrap();
+        assert_eq!(on_disk(&s), 202);
+        v.add_soon(entry(203)).unwrap();
+        let first = v.list().last().unwrap().address.clone();
+        v.delete_many(&[first.clone()]).unwrap();
+        assert_eq!(on_disk(&s), 202);
+        // ...with a flush, and with locking the vault.
+        v.add_soon(entry(204)).unwrap();
+        v.flush().unwrap();
+        assert_eq!(on_disk(&s), 203);
+        v.add_soon(entry(205)).unwrap();
+        v.lock();
+        assert_eq!(on_disk(&s), 204);
+        // Every key that came back opens to the right address.
+        v.unlock(PW).unwrap();
+        assert_eq!(v.list().len(), 204);
+        assert!(v.add_soon(entry(206)).is_ok());
+        v.lock();
+        assert!(v.add_soon(entry(207)).is_err());
+    }
+
+    impl Scratch {
+        /// A vault that remembers its save counter in a second folder, as the app does.
+        fn remembering(&self) -> Vault {
+            self.vault().remembering(self.0.join("roaming").join("seen.json"))
+        }
+    }
+
+    #[test]
+    fn an_older_copy_of_the_file_is_noticed() {
+        let s = Scratch::new("older");
+        let path = s.0.join("vault.json");
+        let mut v = s.remembering();
+        v.create(PW, FAST).unwrap();
+        v.add(entry(1)).unwrap();
+        let old = fs::read(&path).unwrap();
+        v.add(entry(2)).unwrap();
+        v.lock();
+        assert_eq!(s.remembering().unlock(PW).unwrap(), Opened::Open);
+
+        // The old file comes back: it is a valid vault, so only this PC's memory can tell.
+        fs::write(&path, &old).unwrap();
+        assert_eq!(s.vault().unlock(PW).unwrap(), Opened::Open);
+        let mut v = s.remembering();
+        assert_eq!(v.unlock(PW).unwrap(), Opened::Older);
+        assert_eq!(v.list().len(), 1);
+        // Locked again without accepting: the warning stays.
+        v.lock();
+        let mut v = s.remembering();
+        assert_eq!(v.unlock(PW).unwrap(), Opened::Older);
+        // Accepted: this file is the current one from now on, and newer than every earlier save.
+        v.accept().unwrap();
+        v.lock();
+        assert_eq!(s.remembering().unlock(PW).unwrap(), Opened::Open);
+        fs::write(&path, &old).unwrap();
+        assert_eq!(s.remembering().unlock(PW).unwrap(), Opened::Older);
+    }
+
+    #[test]
+    fn a_key_cut_out_of_the_file_is_noticed() {
+        let s = Scratch::new("cut");
+        let path = s.0.join("vault.json");
+        let mut v = s.vault();
+        v.create(PW, FAST).unwrap();
+        v.add(entry(1)).unwrap();
+        v.add(entry(2)).unwrap();
+        v.lock();
+        let mut file: VaultFile = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let cut = file.entries.remove(0);
+        fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+        // No memory outside the file is needed for this one.
+        let mut v = s.vault();
+        assert_eq!(v.unlock(PW).unwrap(), Opened::Changed);
+        assert_eq!(v.list().len(), 1);
+        v.accept().unwrap();
+        v.lock();
+        assert_eq!(s.vault().unlock(PW).unwrap(), Opened::Open);
+
+        // The same key put in twice, and a state record from another save, show too.
+        let mut file: VaultFile = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let state = file.state.clone();
+        file.entries.push(cut);
+        fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+        assert_eq!(s.vault().unlock(PW).unwrap(), Opened::Changed);
+        file.state = Some(Sealed { nonce: state.as_ref().unwrap().nonce.clone(), ct: file.entries[0].sealed.ct.clone() });
+        fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+        assert_eq!(s.vault().unlock(PW).unwrap(), Opened::Changed);
+    }
+
+    #[test]
+    fn a_file_from_before_the_state_record_gets_one() {
+        let s = Scratch::new("upgrade");
+        let path = s.0.join("vault.json");
+        let mut v = s.vault();
+        v.create(PW, FAST).unwrap();
+        v.add(entry(1)).unwrap();
+        v.lock();
+        let strip = || {
+            let mut file: VaultFile = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            file.state = None;
+            fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+        };
+        // An old file on a PC that has never seen this vault: opens, and gets its record.
+        strip();
+        assert!(!String::from_utf8(fs::read(&path).unwrap()).unwrap().contains("\"state\""));
+        assert_eq!(s.remembering().unlock(PW).unwrap(), Opened::Open);
+        assert!(String::from_utf8(fs::read(&path).unwrap()).unwrap().contains("\"state\""));
+        // The record taken out again, on a PC that has seen the vault with one: a warning.
+        strip();
+        assert_eq!(s.remembering().unlock(PW).unwrap(), Opened::Changed);
+    }
+
+    #[test]
+    fn the_recovery_key_keeps_the_warning_and_destroy_forgets_the_vault() {
+        let s = Scratch::new("recover-older");
+        let path = s.0.join("vault.json");
+        let mut v = s.remembering();
+        let recovery = v.create(PW, FAST).unwrap();
+        let old = fs::read(&path).unwrap();
+        v.add(entry(1)).unwrap();
+        v.lock();
+        fs::write(&path, &old).unwrap();
+        const NEW: &str = "walrus-Pencil-88-harbor-moss";
+        let mut v = s.remembering();
+        assert_eq!(v.recover(&recovery, NEW, FAST).unwrap(), Opened::Older);
+        v.lock();
+        let mut v = s.remembering();
+        assert_eq!(v.unlock(NEW).unwrap(), Opened::Older);
+        v.accept().unwrap();
+
+        let seen = s.0.join("roaming").join("seen.json");
+        assert_ne!(fs::read(&seen).unwrap(), b"{}");
+        v.destroy(NEW).unwrap();
+        assert_eq!(fs::read(&seen).unwrap(), b"{}");
+        assert_eq!(s.remembering().create(PW, FAST).map(|_| ()), Ok(()));
+    }
+
+    #[test]
+    fn a_swapped_file_does_not_get_another_password_accepted() {
+        const OTHER: &str = "walrus-Pencil-88-harbor-moss";
+        let (s, t) = (Scratch::new("swap-mine"), Scratch::new("swap-theirs"));
+        let mut v = s.vault();
+        v.create(PW, FAST).unwrap();
+        v.add(entry(1)).unwrap();
+        let mut theirs = t.vault();
+        theirs.create(OTHER, FAST).unwrap();
+        theirs.lock();
+        // Someone swaps the file on disk for a vault of their own while this one is open.
+        fs::copy(t.0.join("vault.json"), s.0.join("vault.json")).unwrap();
+        assert!(v.check(OTHER).is_err());
+        v.check(PW).unwrap();
+        // Locked, the file is all there is to go by.
+        v.open = None;
+        v.check(OTHER).unwrap();
+    }
+}

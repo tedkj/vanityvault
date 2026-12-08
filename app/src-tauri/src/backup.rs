@@ -40,7 +40,10 @@ const MAX_PAGES: usize = 40;
 const BAD_ANSWER: &str = "The VanityCloud server sent an answer this app could not read.";
 
 /// The weakest password settings the app accepts from a server.
+#[cfg(not(test))]
 const MIN_KDF: Kdf = Kdf { m_kib: 65_536, t: 2, p: 1 };
+#[cfg(test)]
+const MIN_KDF: Kdf = Kdf { m_kib: 8, t: 1, p: 1 };
 
 pub struct WireError {
     pub status: u16,
@@ -536,31 +539,71 @@ fn remember(backup: &State<SharedBackup>, vault: &State<SharedVault>) {
     }
 }
 
+/// True when `username` is the account the vault already remembers as its own.
+fn is_known(known: Option<&str>, username: &str) -> bool {
+    known.is_some() && clean_username(username).ok().as_deref() == known
+}
+
+/// Which VanityCloud account a vault backs up to is its owner's choice, so it takes the vault
+/// password: to make an account, to sign in to another account than the one the vault remembers,
+/// and to make the vault forget its account. Without this, someone at an open vault could make an
+/// account with a password of their own and upload every key to it. Signing in to the remembered
+/// account needs no vault password: that account is the owner's, and its own password guards it.
+fn owner(vault: &State<SharedVault>, username: Option<&str>, vault_password: &str) -> Result<(), String> {
+    let vault = vault.lock().unwrap();
+    if username.is_some_and(|u| is_known(vault.cloud_account().as_deref(), u)) {
+        return Ok(());
+    }
+    vault.check(vault_password)
+}
+
 /// One VanityCloud account per vault: a vault that remembers one sends its user back to it
 /// (sign in, or the VanityCloud recovery key) instead of into a second account.
 #[tauri::command(async)]
-pub fn backup_register(backup: State<SharedBackup>, vault: State<SharedVault>, username: String, password: String) -> Result<String, String> {
-    let password = Zeroizing::new(password);
+pub fn backup_register(
+    backup: State<SharedBackup>,
+    vault: State<SharedVault>,
+    username: String,
+    password: String,
+    vault_password: String,
+) -> Result<String, String> {
+    let (password, vault_password) = (Zeroizing::new(password), Zeroizing::new(vault_password));
     let known = vault.lock().unwrap().cloud_account();
     if let Some(known) = known {
         return Err(format!("This vault already has a VanityCloud account: {known}. Sign in to it, or use its VanityCloud recovery key."));
     }
+    owner(&vault, None, &vault_password)?;
     let recovery = backup.lock().unwrap().register(&username, &password, vault::DEFAULT_KDF)?;
     remember(&backup, &vault);
     Ok(recovery)
 }
 
 #[tauri::command(async)]
-pub fn backup_login(backup: State<SharedBackup>, vault: State<SharedVault>, username: String, password: String) -> Result<(), String> {
-    let password = Zeroizing::new(password);
+pub fn backup_login(
+    backup: State<SharedBackup>,
+    vault: State<SharedVault>,
+    username: String,
+    password: String,
+    vault_password: String,
+) -> Result<(), String> {
+    let (password, vault_password) = (Zeroizing::new(password), Zeroizing::new(vault_password));
+    owner(&vault, Some(&username), &vault_password)?;
     backup.lock().unwrap().login(&username, &password)?;
     remember(&backup, &vault);
     Ok(())
 }
 
 #[tauri::command(async)]
-pub fn backup_recover(backup: State<SharedBackup>, vault: State<SharedVault>, username: String, recovery_key: String, password: String) -> Result<(), String> {
-    let (recovery_key, password) = (Zeroizing::new(recovery_key), Zeroizing::new(password));
+pub fn backup_recover(
+    backup: State<SharedBackup>,
+    vault: State<SharedVault>,
+    username: String,
+    recovery_key: String,
+    password: String,
+    vault_password: String,
+) -> Result<(), String> {
+    let (recovery_key, password, vault_password) = (Zeroizing::new(recovery_key), Zeroizing::new(password), Zeroizing::new(vault_password));
+    owner(&vault, Some(&username), &vault_password)?;
     backup.lock().unwrap().recover(&username, &recovery_key, &password, vault::DEFAULT_KDF)?;
     remember(&backup, &vault);
     Ok(())
@@ -569,7 +612,9 @@ pub fn backup_recover(backup: State<SharedBackup>, vault: State<SharedVault>, us
 /// Forgets the remembered account on this PC, for when it no longer exists (deleted elsewhere, or
 /// unused for 24 months). Nothing is sent.
 #[tauri::command(async)]
-pub fn backup_forget(vault: State<SharedVault>) -> Result<(), String> {
+pub fn backup_forget(vault: State<SharedVault>, vault_password: String) -> Result<(), String> {
+    let vault_password = Zeroizing::new(vault_password);
+    owner(&vault, None, &vault_password)?;
     vault.lock().unwrap().set_cloud_account(None)
 }
 
@@ -627,4 +672,365 @@ pub fn backup_delete_account(backup: State<SharedBackup>, vault: State<SharedVau
     backup.lock().unwrap().delete_account(&password)?;
     let _ = vault.lock().unwrap().set_cloud_account(None);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::SigningKey;
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::Arc;
+
+    const FAST: Kdf = Kdf { m_kib: 64, t: 1, p: 1 };
+    const PW: &str = "plum-Trombone-41-glacier-kite";
+    const PW2: &str = "walrus-Lantern-88-orbit-fig";
+
+    /// A stand-in server that lives in memory and follows the same rules as the real one.
+    #[derive(Default)]
+    struct Fake {
+        accounts: Vec<Value>,
+        entries: HashMap<String, BTreeMap<String, Value>>,
+        sessions: HashMap<String, String>,
+        tokens: u32,
+        /// When set, prelogin answers with these settings whatever the account says.
+        force_kdf: Option<Value>,
+    }
+    #[derive(Clone, Default)]
+    struct Server(Arc<Mutex<Fake>>);
+
+    impl Fake {
+        fn open(&mut self, account: &str) -> Value {
+            self.tokens += 1;
+            let token = format!("token-{}", self.tokens);
+            self.sessions.insert(token.clone(), account.to_string());
+            json!({ "token": token })
+        }
+        fn by_name(&mut self, name: &Value) -> Option<&mut Value> {
+            self.accounts.iter_mut().find(|a| a["username"] == *name)
+        }
+    }
+
+    impl Wire for Server {
+        fn call(&self, path: &str, token: Option<&str>, b: Value) -> Result<Value, WireError> {
+            let mut guard = self.0.lock().unwrap();
+            let f = &mut *guard;
+            let fail = |status, message: &str| Err(WireError { status, message: message.into() });
+            let who = token.and_then(|t| f.sessions.get(t).cloned());
+            match path {
+                "prelogin" => {
+                    let forced = f.force_kdf.clone();
+                    let (salt, kdf) = match f.by_name(&b["username"]) {
+                        Some(a) => (a["salt"].clone(), a["kdf"].clone()),
+                        None => (json!(B64.encode([9u8; 16])), kdf_json(FAST)),
+                    };
+                    return Ok(json!({ "salt": salt, "kdf": forced.unwrap_or(kdf) }));
+                }
+                "register" => {
+                    if f.by_name(&b["username"]).is_some() {
+                        return fail(409, "That username is taken.");
+                    }
+                    let id = b["account_id"].as_str().unwrap().to_string();
+                    f.accounts.push(b);
+                    return Ok(f.open(&id));
+                }
+                "login" => {
+                    let Some(a) = f.by_name(&b["username"]).filter(|a| a["auth_key"] == b["auth_key"]).map(|a| a.clone()) else {
+                        return fail(401, "Wrong username or password.");
+                    };
+                    let mut r = f.open(a["account_id"].as_str().unwrap());
+                    r["account_id"] = a["account_id"].clone();
+                    r["wrapped_key"] = a["wrapped_key"].clone();
+                    return Ok(r);
+                }
+                "recover/start" | "recover/finish" => {
+                    let Some(a) = f.by_name(&b["username"]).filter(|a| a["recovery_auth"] == b["recovery_auth"]) else {
+                        return fail(401, "That username and recovery key do not belong together.");
+                    };
+                    if path == "recover/start" {
+                        return Ok(json!({ "account_id": a["account_id"], "wrapped_key_recovery": a["wrapped_key_recovery"] }));
+                    }
+                    for k in ["salt", "kdf", "auth_key", "wrapped_key"] {
+                        a[k] = b[k].clone();
+                    }
+                    let id = a["account_id"].as_str().unwrap().to_string();
+                    f.sessions.retain(|_, v| *v != id);
+                    return Ok(f.open(&id));
+                }
+                _ => {}
+            }
+            let Some(id) = who else { return fail(401, "You are signed out. Sign in again.") };
+            match path {
+                "logout" => {
+                    f.sessions.remove(token.unwrap());
+                    Ok(json!({}))
+                }
+                "password" | "account/delete" => {
+                    let a = f.accounts.iter_mut().find(|a| a["account_id"] == id.as_str()).unwrap();
+                    if a["auth_key"] != b["auth_key"] {
+                        return fail(403, "Wrong password.");
+                    }
+                    f.sessions.retain(|_, v| *v != id);
+                    if path == "password" {
+                        for (to, from) in [("salt", "salt"), ("kdf", "kdf"), ("auth_key", "new_auth_key"), ("wrapped_key", "wrapped_key")] {
+                            a[to] = b[from].clone();
+                        }
+                        return Ok(f.open(&id));
+                    }
+                    f.accounts.retain(|a| a["account_id"] != id.as_str());
+                    f.entries.remove(&id);
+                    Ok(json!({}))
+                }
+                "entries/list" => {
+                    // Small pages, so the paging is exercised.
+                    let after = b["after"].as_str().unwrap_or("").to_string();
+                    let all: Vec<Value> = f.entries.entry(id).or_default().iter().filter(|(k, _)| **k > after).map(|(_, v)| v.clone()).collect();
+                    Ok(json!({ "entries": all[..all.len().min(20)], "more": all.len() > 20 }))
+                }
+                "entries/put" => {
+                    let list = b["entries"].as_array().unwrap();
+                    assert!(list.len() <= PER_CALL);
+                    for e in list {
+                        f.entries.entry(id.clone()).or_default().insert(e["id"].as_str().unwrap().to_string(), e.clone());
+                    }
+                    Ok(json!({ "stored": list.len() }))
+                }
+                "entries/delete" => {
+                    for i in b["ids"].as_array().unwrap() {
+                        f.entries.entry(id.clone()).or_default().remove(i.as_str().unwrap());
+                    }
+                    Ok(json!({}))
+                }
+                _ => fail(404, "Not found."),
+            }
+        }
+    }
+
+    fn entry(seed_byte: u8) -> Entry {
+        let seed = Zeroizing::new([seed_byte; 32]);
+        let public = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+        let view = EntryView { address: bs58::encode(public).into_string(), prefix_len: 3, suffix_len: 0, tries: 42, at: 1_700_000_000_000 + seed_byte as u64 };
+        Entry { view, seed }
+    }
+    fn entries(n: u8) -> Vec<Entry> {
+        (1..=n).map(entry).collect()
+    }
+    fn client(server: &Server) -> Backup {
+        Backup::new(Box::new(server.clone()))
+    }
+    fn addresses(l: &Listing) -> Vec<String> {
+        l.entries.iter().map(|e| e.address.clone()).collect()
+    }
+
+    /// The whole journey through `wire`: used with the in-memory server and with a real one.
+    fn journey(make: &dyn Fn() -> Backup, name: &str) {
+        let mut b = make();
+        assert!(b.register(name, "password1", FAST).is_err());
+        assert!(b.register("x", PW, FAST).is_err());
+        assert!(b.register("tedkj", PW, FAST).unwrap_err().contains("6 to 32"));
+        assert!(b.register("someone@example.com", PW, FAST).unwrap_err().contains("email"));
+        let recovery = b.register(name, PW, FAST).unwrap();
+        assert_eq!(recovery.len(), 39);
+        assert_eq!(b.username(), Some(name));
+        assert!(make().register(name, PW, FAST).unwrap_err().contains("taken"));
+        assert_eq!(b.upload(entries(7)).unwrap(), 7);
+        // Backing the same keys up again changes nothing.
+        b.upload(entries(3)).unwrap();
+        b.logout();
+        assert!(b.list().is_err());
+
+        // Another PC: wrong password, then the right one.
+        let mut b = make();
+        assert!(b.login(name, PW2).unwrap_err().contains("Wrong username or password"));
+        assert!(b.login("nobody-here", PW).unwrap_err().contains("Wrong username or password"));
+        b.login(&name.to_uppercase(), PW).unwrap();
+        let listing = b.list().unwrap();
+        assert_eq!((listing.entries.len(), listing.unreadable), (7, 0));
+        assert_eq!(listing.entries[0].address, entry(7).view.address, "newest first");
+        let back = b.copies(&addresses(&listing)).unwrap();
+        assert!(back.iter().all(|e| e.is_consistent()));
+        assert_eq!(back.iter().find(|e| e.view == entry(4).view).unwrap().seed[..], [4u8; 32]);
+
+        // Remove one, then change the password.
+        b.remove(&[entry(2).view.address]).unwrap();
+        assert_eq!(b.list().unwrap().entries.len(), 6);
+        assert!(b.change_password(PW2, PW2, FAST).unwrap_err().contains("Wrong password"));
+        assert!(b.change_password(PW, "abc", FAST).is_err());
+        b.change_password(PW, PW2, FAST).unwrap();
+        assert_eq!(b.list().unwrap().entries.len(), 6);
+        assert!(make().login(name, PW).is_err());
+
+        // Forgotten password: the recovery key sets a new one and the keys are still readable.
+        let mut b = make();
+        assert!(b.recover(name, "AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA", PW, FAST).is_err());
+        assert!(b.recover(name, "nonsense", PW, FAST).is_err());
+        assert!(b.recover(name, &recovery, "abc", FAST).is_err());
+        b.recover(name, &recovery.to_lowercase().replace('-', " "), PW, FAST).unwrap();
+        assert_eq!(b.list().unwrap().entries.len(), 6);
+        assert!(make().login(name, PW2).is_err());
+
+        // Deleting the account needs the password and leaves nothing behind.
+        assert!(b.delete_account(PW2).unwrap_err().contains("Wrong password"));
+        b.delete_account(PW).unwrap();
+        assert_eq!(b.username(), None);
+        assert!(make().login(name, PW).is_err());
+    }
+
+    #[test]
+    fn the_whole_journey() {
+        let server = Server::default();
+        journey(&|| client(&server), "tester");
+        let f = server.0.lock().unwrap();
+        assert!(f.accounts.is_empty() && f.entries.is_empty());
+    }
+
+    #[test]
+    fn the_server_holds_nothing_readable() {
+        let server = Server::default();
+        let mut b = client(&server);
+        let recovery = b.register("tester", PW, FAST).unwrap();
+        b.upload(entries(5)).unwrap();
+        let held = {
+            let f = server.0.lock().unwrap();
+            format!("{:?} {:?}", f.accounts, f.entries)
+        };
+        let e = entry(3);
+        let secret = bs58::encode([[3u8; 32].as_slice(), &bs58::decode(&e.view.address).into_vec().unwrap()].concat()).into_string();
+        for needle in [PW, recovery.as_str(), e.view.address.as_str(), secret.as_str(), &B64.encode([3u8; 32]), &hex(&[3u8; 32])] {
+            assert!(!held.contains(needle), "the server can read {needle}");
+        }
+        // The vault key itself is not there either: it is only there wrapped.
+        let key = b.session.as_ref().unwrap().key.clone();
+        assert!(!held.contains(&B64.encode(&key[..])));
+    }
+
+    #[test]
+    fn boxes_that_were_moved_or_changed_are_not_trusted() {
+        let server = Server::default();
+        let mut b = client(&server);
+        b.register("tester", PW, FAST).unwrap();
+        b.upload(entries(5)).unwrap();
+        let mine = b.session.as_ref().unwrap().account_id.clone();
+        let mut other = client(&server);
+        other.register("evelyn", PW, FAST).unwrap();
+        other.upload(vec![entry(99)]).unwrap();
+        let theirs = other.session.as_ref().unwrap().account_id.clone();
+        {
+            let mut f = server.0.lock().unwrap();
+            let foreign = f.entries[&theirs].values().next().unwrap().clone();
+            let boxes = f.entries.get_mut(&mine).unwrap();
+            let ids: Vec<String> = boxes.keys().cloned().collect();
+            // Swap the contents of two boxes, and plant a box from another account.
+            let (a, c) = (boxes[&ids[0]].clone(), boxes[&ids[1]].clone());
+            boxes.get_mut(&ids[0]).unwrap()["ct"] = c["ct"].clone();
+            boxes.get_mut(&ids[0]).unwrap()["nonce"] = c["nonce"].clone();
+            boxes.get_mut(&ids[1]).unwrap()["ct"] = a["ct"].clone();
+            boxes.get_mut(&ids[1]).unwrap()["nonce"] = a["nonce"].clone();
+            let mut planted = foreign;
+            planted["id"] = json!("ffffffffffffffff");
+            boxes.insert("ffffffffffffffff".into(), planted);
+        }
+        let listing = b.list().unwrap();
+        assert_eq!((listing.entries.len(), listing.unreadable), (3, 3));
+        assert!(b.copies(&[entry(99).view.address]).is_err());
+    }
+
+    #[test]
+    fn a_server_cannot_weaken_the_password_step_or_swap_the_key() {
+        let server = Server::default();
+        client(&server).register("tester", PW, FAST).unwrap();
+        server.0.lock().unwrap().force_kdf = Some(json!({ "m_kib": 4, "t": 1, "p": 1 }));
+        assert!(client(&server).login("tester", PW).unwrap_err().contains("does not accept"));
+        server.0.lock().unwrap().force_kdf = None;
+        // The server hands out another account's wrapped key.
+        client(&server).register("evelyn", PW, FAST).unwrap();
+        {
+            let mut f = server.0.lock().unwrap();
+            let eve = f.accounts[1]["wrapped_key"].clone();
+            f.accounts[0]["wrapped_key"] = eve;
+        }
+        assert!(client(&server).login("tester", PW).unwrap_err().contains("does not open"));
+    }
+
+    #[test]
+    fn a_dead_session_signs_the_app_out() {
+        let server = Server::default();
+        let mut b = client(&server);
+        b.register("tester", PW, FAST).unwrap();
+        server.0.lock().unwrap().sessions.clear();
+        assert!(b.upload(entries(1)).unwrap_err().contains("signed out"));
+        assert_eq!(b.username(), None);
+    }
+
+    #[test]
+    fn large_batches_are_split() {
+        let server = Server::default();
+        let mut b = client(&server);
+        b.register("tester", PW, FAST).unwrap();
+        // 450 distinct keys: the stand-in server refuses more than 200 per call.
+        let many: Vec<Entry> = (0..450u32)
+            .map(|i| {
+                let mut seed = Zeroizing::new([0u8; 32]);
+                seed[..4].copy_from_slice(&i.to_le_bytes());
+                let address = bs58::encode(SigningKey::from_bytes(&seed).verifying_key().to_bytes()).into_string();
+                Entry { view: EntryView { address, prefix_len: 0, suffix_len: 3, tries: 1, at: i as u64 }, seed }
+            })
+            .collect();
+        let all: Vec<String> = many.iter().map(|e| e.view.address.clone()).collect();
+        assert_eq!(b.upload(many).unwrap(), 450);
+        assert_eq!(b.list().unwrap().entries.len(), 450);
+        b.remove(&all[..300]).unwrap();
+        assert_eq!(b.list().unwrap().entries.len(), 150);
+    }
+
+    /// The same journey over real HTTP. VV_TEST_API says where: a server on this PC
+    /// (`wrangler dev` in `api`), or the real one, where the test makes one account with a random
+    /// name and deletes it again at the end.
+    #[test]
+    #[ignore]
+    fn the_whole_journey_over_http() {
+        let Ok(url) = std::env::var("VV_TEST_API") else {
+            eprintln!("VV_TEST_API is not set, so this was skipped");
+            return;
+        };
+        assert!(url.starts_with("http://127.0.0.1:") || url == API, "this test only talks to this PC or the real backup server");
+        let name = format!("journey-{}", hex(&random::<4>()));
+        journey(&|| Backup::new(Box::new(Http::new(&url))), &name);
+    }
+
+    /// Makes the public demo account on the real server, for the site's "what the server sees":
+    /// one vanity key (ending in "vv") backed up with the app's real code and real password
+    /// settings. The password and recovery key are random and thrown away; nobody can open it.
+    /// Run only on purpose: VV_DEMO=1.
+    #[test]
+    #[ignore]
+    fn make_the_demo_account() {
+        if std::env::var("VV_DEMO").as_deref() != Ok("1") {
+            eprintln!("VV_DEMO is not 1, so this was skipped");
+            return;
+        }
+        let (seed, address, tries) = (1u64..)
+            .find_map(|n| {
+                let seed = Zeroizing::new(random::<32>());
+                let a = bs58::encode(SigningKey::from_bytes(&seed).verifying_key().to_bytes()).into_string();
+                a.ends_with("vv").then_some((seed, a, n))
+            })
+            .unwrap();
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        let entry = Entry { view: EntryView { address: address.clone(), prefix_len: 0, suffix_len: 2, tries, at }, seed };
+        let password = format!("demo-{}-Vault", hex(&random::<24>()));
+        let mut b = Backup::new(Box::new(Http::new(API)));
+        b.register("vanityvault-demo", &password, vault::DEFAULT_KDF).unwrap();
+        assert_eq!(b.upload(vec![entry]).unwrap(), 1);
+        b.logout();
+        println!("demo account made: vanityvault-demo, one key for {address}");
+    }
+
+    #[test]
+    fn only_the_remembered_account_skips_the_vault_password() {
+        assert!(is_known(Some("plum.trombone"), "plum.trombone"));
+        assert!(is_known(Some("plum.trombone"), "  Plum.Trombone "));
+        assert!(!is_known(Some("plum.trombone"), "plum.trombone2"));
+        assert!(!is_known(None, "plum.trombone"));
+        assert!(!is_known(Some("plum.trombone"), ""));
+    }
 }
