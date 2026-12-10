@@ -25,6 +25,7 @@
       case 'account/delete': return ['Delete your backup account', 'A proof of your VanityCloud password. The VanityCloud server then deletes the account and every box in it.'];
       case 'entries/put': return [`Back up ${plural(n('entries'))}`, 'Each key travels as a locked box. Only your password opens it.'];
       case 'entries/delete': return [`Remove ${plural(n('ids'))} from the backup`, 'The box ids only. Your vault on this PC is not touched.'];
+      case 'speed': return ["Share this card's speed", 'Your graphics card, its driver, the app version and the speeds measured on this PC. No account, and nothing about you, your vault or your keys.'];
       default: return ['A request to the VanityCloud server', 'The full request is below.'];
     }
   }
@@ -40,15 +41,24 @@
     wrapped_key_recovery: 'The same key, locked a second way. Only your VanityCloud recovery key opens it.',
     entries: 'Locked boxes. The id says nothing about the key, the nonce is random, and ct is the locked key with its address.',
     ids: 'Which boxes to remove. The ids say nothing about the keys.',
+    card: 'The name your graphics card reports.',
+    driver: "The version of the card's driver.",
+    app: 'The VanityVault version that measured it.',
+    choice: 'Which of the two builds of the key program your card runs fastest.',
+    stock_rate: 'Keys per second with the standard build.',
+    alt_rate: 'Keys per second with the second build (0 if your card has only one).',
+    best_rate: 'The best speed your card has held for 30 seconds.',
   };
 
   function answer(ok: boolean) {
     if (!cur) return;
-    engine.netAnswer(cur.id, ok, ok && trust);
+    // A shared card speed is a one-off: the tick is not offered for it and does not apply to it.
+    const always = ok && trust && cur.path !== 'speed';
+    engine.netAnswer(cur.id, ok, always);
     queue = queue.slice(1);
     view = 'explained';
     // Once trusted, the core stops asking; anything already waiting goes the same way.
-    if (ok && trust) {
+    if (always) {
       queue.forEach((a) => engine.netAnswer(a.id, true, true));
       queue = [];
     }
@@ -108,7 +118,7 @@ Authorization: Bearer (your session pass, hidden){/if}
         </div>
       </div>
 
-      <label class="tick"><input type="checkbox" bind:checked={trust} /><span>Stop showing these until VanityVault closes</span></label>
+      {#if cur.path !== 'speed'}<label class="tick"><input type="checkbox" bind:checked={trust} /><span>Stop showing these until VanityVault closes</span></label>{/if}
       <div class="row">
         <button class="btn" onclick={() => answer(false)}>Don't send</button>
         <!-- svelte-ignore a11y_autofocus -->

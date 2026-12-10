@@ -6,7 +6,8 @@
   import Faq from './screens/Faq.svelte';
   import Gate from './screens/Gate.svelte';
   import NetAsk from './lib/NetAsk.svelte';
-  import { engine, win, type About, type Entry, type Status } from './lib/engine';
+  import EngineSheet from './lib/EngineSheet.svelte';
+  import { engine, win, type About, type Entry, type EngineDetails, type Status } from './lib/engine';
   import { prefs } from './lib/prefs';
   import { cloud, sync, load, reset } from './lib/cloud.svelte';
 
@@ -14,7 +15,20 @@
   let tab = $state<Tab>('hunt');
   let status = $state<Status | null>(null);
   let entries = $state<Entry[]>([]);
-  let about = $state<About>({ threads: 0, card: { state: 'starting', name: '' } });
+  let about = $state<About>({ threads: 0, cpu: '', card: { state: 'starting', name: '', note: '', tuning: false, driver: '', vendor: '', changed: '' } });
+  // The Engine window, and whether the question about sharing the card's speed is still open.
+  let engineOpen = $state(false);
+  let details = $state<EngineDetails | null>(null);
+  const askShare = $derived(!!details?.tuned && details.tuned.stock_rate > 0 && details.tuned.best_rate > 0 && details.tuned.shared === '' && !about.card.tuning);
+  $effect(() => {
+    // Read again whenever the card's state or its tuning changes.
+    void [about.card.state, about.card.note, about.card.tuning];
+    const read = () => engine.engineDetails().then((d) => (details = d));
+    read();
+    // The card's best 30-second speed arrives a while after the tuning, with no event of its own.
+    const again = setInterval(read, 20_000);
+    return () => clearInterval(again);
+  });
 
   const refresh = () => engine.list().then((e) => (entries = e));
 
@@ -121,6 +135,9 @@
       <button class:on={tab === 'faq'} onclick={() => (tab = 'faq')}>FAQ</button>
       <button class:on={tab === 'about'} onclick={() => (tab = 'about')}>About</button>
       <div class="eng">
+        <button class="more" aria-label="Engine details" title="Engine details" onclick={() => (engineOpen = true)}>
+          {#if askShare}<i></i>{/if}<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h9M8.5 4.5 12 8l-3.5 3.5" /></svg>
+        </button>
         <div class="label">Engine</div>
         {#if about.card.state === 'ready'}
           <b>GPU</b>
@@ -152,7 +169,8 @@
   {:else if status}
     <main class="full">{#key status}<Gate {status} onOpen={opened} />{/key}</main>
   {/if}
-  <NetAsk />
+  {#if engineOpen}<EngineSheet onClose={() => (engineOpen = false)} onChanged={() => engine.engineDetails().then((d) => (details = d))} />{/if}
+<NetAsk />
 </div>
 
 <style>
@@ -253,6 +271,47 @@
     font-size: 12px;
     color: var(--mute);
     line-height: 1.7;
+  }
+  .eng {
+    position: relative;
+  }
+  nav .eng button.more {
+    position: absolute;
+    top: 7px;
+    right: 7px;
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    display: grid;
+    place-items: center;
+    place-content: center;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    color: var(--mute);
+  }
+  nav .eng button.more:hover {
+    color: var(--text);
+    border-color: var(--line2);
+  }
+  .eng .more svg {
+    width: 13px;
+    height: 13px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.6;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  /* A question is waiting in the Engine window. */
+  .eng .more i {
+    position: absolute;
+    top: -3px;
+    right: -3px;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--cyan);
+    box-shadow: 0 0 8px var(--cyan);
   }
   .eng b {
     display: block;

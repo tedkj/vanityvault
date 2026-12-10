@@ -14,8 +14,26 @@ export type Hit = Entry & { saved: boolean; error: string; finds: number };
 // `soon` is how many list finds to expect in the first `soonTries` keys of the hunt.
 export type Estimate = { mean: number; words: number; listMean: number; soon: number };
 // The graphics card: 'starting' while it is set up and checked, 'ready' when hunts use it, 'none' when this PC hunts on the processor.
-export type Card = { state: 'starting' | 'ready' | 'none'; name: string };
-export type About = { threads: number; card: Card };
+// `note` is a few words about the card's tuning ("tuned +18%"), or empty. `tuning` is true while the engine is finding the card's fastest build.
+// `driver` is the card's driver version, `vendor` its maker, and `changed` says what is new since the card was last timed on this PC.
+export type Card = { state: 'starting' | 'ready' | 'none'; name: string; note: string; tuning: boolean; driver: string; vendor: '' | 'nvidia' | 'amd' | 'intel'; changed: '' | 'driver' | 'card' };
+// `cpu` is the processor's own name for itself.
+export type About = { threads: number; cpu: string; card: Card };
+// One card's timing, as kept in tune.json next to the vault file. Speeds are keys per second; `at` is seconds since 1970.
+export type Tuned = {
+  card: string;
+  driver: string;
+  app: string;
+  choice: 'stock' | 'reg128';
+  stock_rate: number;
+  alt_rate: number;
+  best_rate: number;
+  at: number;
+  problem: string;
+  shared: '' | 'yes' | 'no';
+  redo: boolean;
+};
+export type EngineDetails = { cpu: string; threads: number; card: Card; tuned: Tuned | null };
 export type Status = 'none' | 'locked' | 'open';
 // What opening the vault found: 'older' (an older save of the file than this PC last saw) and
 // 'changed' (not the list of keys the app last saved) are warnings to accept or lock again.
@@ -41,8 +59,16 @@ function sub<T>(name: string, cb: (p: T) => void): () => void {
   };
 }
 
+// The browser preview's stand-ins for the card and its timing.
+const previewCard: Card = { state: 'ready', name: 'Preview card (no real keys)', note: '', tuning: true, driver: '600.00', vendor: 'nvidia', changed: 'driver' };
+const previewTuned: Tuned = { card: previewCard.name, driver: '600.00', app: '0.0.0', choice: 'reg128', stock_rate: 18.2e6, alt_rate: 21.5e6, best_rate: 21.6e6, at: 1796900000, problem: '', shared: '', redo: false };
+
 const real = {
   about: () => invoke<About>('about'),
+  engineDetails: () => invoke<EngineDetails>('engine_details'),
+  engineRetune: () => invoke<void>('engine_retune'),
+  // Yes opens the Send window with the exact message; "Don't send" there rejects, and nothing is sent.
+  engineShare: (yes: boolean) => invoke<void>('engine_share', { yes }),
   onAbout: (cb: (a: About) => void) => sub('engine-about', cb),
   estimate: (start: string, end: string, anyCase: boolean, list: string, soonTries: number) =>
     invoke<Estimate>('hunt_estimate', { start, end, anyCase, list, soonTries }),
@@ -165,9 +191,12 @@ function mock(): typeof real {
     return { score, ok: score >= 3, hint: score < 3 && p ? 'Short passwords are easy to guess.' : '' };
   };
   return {
-    about: async () => ({ threads: 15, card: { state: 'starting', name: '' } }),
+    about: async () => ({ threads: 15, cpu: 'Preview Processor 9000', card: { state: 'starting', name: '', note: '', tuning: false, driver: '', vendor: '', changed: '' } }),
+    engineDetails: async () => ({ cpu: 'Preview Processor 9000', threads: 15, card: { ...previewCard, tuning: false }, tuned: { ...previewTuned } }),
+    engineRetune: async () => void (previewTuned.redo = true),
+    engineShare: async (yes) => void (previewTuned.shared = yes ? 'yes' : 'no'),
     onAbout: (cb) => {
-      const id = setTimeout(() => ((ready = true), cb({ threads: 15, card: { state: 'ready', name: 'Preview card (no real keys)' } })), 12000);
+      const id = setTimeout(() => ((ready = true), cb({ threads: 15, cpu: 'Preview Processor 9000', card: previewCard })), 12000);
       return () => clearTimeout(id);
     },
     estimate: async (s, e, _c, list, soonTries) => est(s, e, list, soonTries),

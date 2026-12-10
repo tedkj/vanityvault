@@ -271,6 +271,27 @@ await check('the daily cleanup deletes accounts unused for 24 months, and only t
   assert.equal((await call('register', newAccount('old.timer'))).status, 200);
 });
 
+await check('a shared card speed is stored, and anything odd is refused', async () => {
+  const good = { card: 'NVIDIA GeForce RTX 2060 SUPER', driver: '591.86', app: '0.3.5', choice: 'reg128', stock_rate: 18170000, alt_rate: 21470000, best_rate: 21500000 };
+  assert.equal((await call('speed', good)).status, 200);
+  assert.equal((await call('speed', { ...good, choice: 'stock', alt_rate: 0, best_rate: 0 })).status, 200);
+  assert.equal((await call('speed', { ...good, card: '' })).status, 400);
+  assert.equal((await call('speed', { ...good, card: 'x'.repeat(81) })).status, 400);
+  assert.equal((await call('speed', { ...good, card: 'RTX <script>é' })).status, 400);
+  assert.equal((await call('speed', { ...good, choice: 'other' })).status, 400);
+  assert.equal((await call('speed', { ...good, stock_rate: 1.5 })).status, 400);
+  assert.equal((await call('speed', { ...good, stock_rate: 5 })).status, 400);
+  assert.equal((await call('speed', { ...good, alt_rate: -1 })).status, 400);
+  assert.equal((await call('speed', { ...good, extra: 'y'.repeat(600) })).status, 413);
+  const out = execSync(`npx wrangler d1 execute DB --local --persist-to ${STATE} --json --command "SELECT card, driver, choice, stock_rate, alt_rate, best_rate FROM speeds ORDER BY id"`, {
+    stdio: 'pipe',
+    env: { ...process.env, CI: '1' },
+  });
+  const rows = JSON.parse(out.toString())[0].results;
+  assert.equal(rows.length, 2);
+  assert.deepEqual(rows[0], { card: good.card, driver: '591.86', choice: 'reg128', stock_rate: 18170000, alt_rate: 21470000, best_rate: 21500000 });
+});
+
 await check('one sender address gets 30 sign-in calls a minute', async () => {
   const seen = [];
   for (let i = 0; i < 34; i++) seen.push((await call('prelogin', { username: 'someone' })).status);

@@ -33,6 +33,8 @@ const SESSION_SECONDS = 12 * 3600;
 // An account nobody has signed in to for this long is deleted, with everything in it.
 const UNUSED_SECONDS = 730 * 86_400;
 const DEFAULT_KDF = { m_kib: 262_144, t: 3, p: 1 };
+// Shared card speeds: the most the table takes in a day, from everyone together.
+const SPEEDS_A_DAY = 5000;
 
 class Fail extends Error {
   constructor(
@@ -300,6 +302,29 @@ const calls: Record<string, (b: Body, env: Env, req: Request) => Promise<unknown
       .run();
     return { deleted: done.meta.changes };
   },
+
+  // A graphics card's measured speed, sent by a user who chose to share it from the app's Engine
+  // window. No account and no session: a row says which card and driver ran how fast under
+  // which app version, and nothing about who sent it. The sender's address is not stored.
+  async speed(b, env) {
+    if (JSON.stringify(b).length > 600) throw new Fail(413, 'Too much data in one request.');
+    const text = (v: unknown, name: string, max: number) => {
+      if (typeof v !== 'string' || v.length < 1 || v.length > max || !/^[ -~]+$/.test(v)) throw new Fail(400, `Bad ${name}.`);
+      return v.trim();
+    };
+    const rate = (v: unknown, name: string, min: number) => {
+      if (!Number.isInteger(v) || (v as number) < min || (v as number) > 100_000_000_000) throw new Fail(400, `Bad ${name}.`);
+      return v as number;
+    };
+    if (b.choice !== 'stock' && b.choice !== 'reg128') throw new Fail(400, 'Bad choice.');
+    const row = [now(), text(b.card, 'card', 80), text(b.driver, 'driver', 40), text(b.app, 'app version', 24), b.choice, rate(b.stock_rate, 'speed', 10_000), rate(b.alt_rate, 'speed', 0), rate(b.best_rate, 'speed', 0)];
+    const today = await env.DB.prepare('SELECT COUNT(*) AS n FROM speeds WHERE at > ?').bind(now() - 86_400).first<{ n: number }>();
+    if ((today?.n ?? 0) >= SPEEDS_A_DAY) throw new Fail(429, 'Enough results for today, thank you. Try again tomorrow.');
+    await env.DB.prepare('INSERT INTO speeds (at, card, driver, app, choice, stock_rate, alt_rate, best_rate) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .bind(...row)
+      .run();
+    return { ok: true };
+  },
 };
 
 function entryId(v: unknown): string {
@@ -336,7 +361,8 @@ async function setPassword(env: Env, id: string, b: Body) {
   ]);
 }
 
-const SIGN_IN = new Set(['prelogin', 'register', 'login', 'recover/start', 'recover/finish']);
+// The calls anyone can make without being signed in get the stricter limit: 30 a minute.
+const SIGN_IN = new Set(['prelogin', 'register', 'login', 'recover/start', 'recover/finish', 'speed']);
 
 async function handle(req: Request, env: Env): Promise<Response> {
   const path = new URL(req.url).pathname;

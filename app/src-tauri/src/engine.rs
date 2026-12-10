@@ -10,6 +10,7 @@
 //! Finding the main pattern ends the hunt. A hunt list find is kept and the hunt carries on.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -17,10 +18,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ed25519_dalek::SigningKey;
 use rand_core::{OsRng, RngCore};
 use serde::Serialize;
+use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager, State};
 use zeroize::Zeroizing;
 
-use crate::gpu::Gpu;
+use crate::backup::SharedBackup;
+use crate::gpu::{self, Gpu, Tuned};
 use crate::list::{Packed, Words};
 use crate::pattern::Pattern;
 use crate::vault::{self, Entry, EntryView, Opened, Strength, Vault};
@@ -93,16 +96,67 @@ struct Tick {
 
 /// The graphics card as the UI sees it: "starting" while it is being set up and checked,
 /// "ready" when hunts will use it, "none" when this PC hunts on the processor.
-#[derive(Clone, Serialize)]
+#[derive(Clone, Default, Serialize)]
 pub struct Card {
     state: &'static str,
     name: String,
+    /// A few words about the card's tuning, or empty (see gpu.rs).
+    note: String,
+    /// True while the engine is finding the card's fastest build.
+    tuning: bool,
+    driver: String,
+    /// "nvidia", "amd", "intel" or empty.
+    vendor: &'static str,
+    /// "driver" or "card" when that is new since the last timing on this PC, else empty.
+    changed: &'static str,
 }
 
 #[derive(Clone, Serialize)]
 pub struct About {
     threads: usize,
+    /// The processor's own name for itself.
+    cpu: String,
     card: Card,
+}
+
+fn about_now(card: Card) -> About {
+    About { threads: threads(), cpu: cpu_name(), card }
+}
+
+/// The processor's name as it reports it, or empty.
+fn cpu_name() -> String {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::__cpuid;
+        #[allow(unused_unsafe)]
+        let leaf = |n: u32| unsafe { __cpuid(n) };
+        if leaf(0x8000_0000).eax >= 0x8000_0004 {
+            let mut bytes = Vec::with_capacity(48);
+            for n in 0x8000_0002u32..=0x8000_0004 {
+                let r = leaf(n);
+                for v in [r.eax, r.ebx, r.ecx, r.edx] {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            let text = String::from_utf8_lossy(&bytes).replace('\0', " ");
+            return text.split_whitespace().collect::<Vec<_>>().join(" ");
+        }
+    }
+    String::new()
+}
+
+/// What the Engine window shows.
+#[derive(Serialize)]
+pub struct Details {
+    cpu: String,
+    threads: usize,
+    card: Card,
+    tuned: Option<Tuned>,
+}
+
+/// Where the card's timing is remembered: next to the vault file.
+fn tune_file(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path().app_local_data_dir().map(|d| d.join("tune.json")).map_err(|e| e.to_string())
 }
 
 pub struct Engine {
@@ -113,7 +167,7 @@ pub struct Engine {
 
 impl Default for Engine {
     fn default() -> Self {
-        let card = Card { state: "starting", name: String::new() };
+        let card = Card { state: "starting", ..Card::default() };
         Self { run: Mutex::default(), gpu: Arc::default(), card: Arc::new(Mutex::new(card)) }
     }
 }
@@ -132,15 +186,20 @@ impl Engine {
             // A driver that crashes instead of reporting an error must not take the app with it.
             let opened = std::panic::catch_unwind(Gpu::open).unwrap_or_else(|_| Err("the graphics driver crashed".into()));
             let now = match opened {
-                Ok(g) => {
-                    let name = g.name.clone();
+                Ok(mut g) => {
+                    // The card's fastest build is remembered next to the vault file.
+                    if let Ok(dir) = app.path().app_local_data_dir() {
+                        g.tune(dir.join("tune.json"));
+                    }
+                    let now = Card { state: "ready", name: g.name.clone(), note: g.note(), tuning: g.tuning(), driver: g.driver.clone(), vendor: g.vendor, changed: g.changed };
+                    g.take_note();
                     *gpu.lock().unwrap() = Some(g);
-                    Card { state: "ready", name }
+                    now
                 }
-                Err(_) => Card { state: "none", name: String::new() },
+                Err(_) => Card { state: "none", ..Card::default() },
             };
             *card.lock().unwrap() = now.clone();
-            let _ = app.emit("engine-about", About { threads: threads(), card: now });
+            let _ = app.emit("engine-about", about_now(now));
         });
     }
 }
@@ -279,7 +338,7 @@ impl Hunt {
     fn on_card(self, gpu: Arc<Mutex<Option<Gpu>>>, card: Arc<Mutex<Card>>) {
         let mut slot = gpu.lock().unwrap();
         let healthy = match slot.as_mut() {
-            Some(g) => self.card_loop(g),
+            Some(g) => self.card_loop(g, &card),
             None => false,
         };
         if healthy {
@@ -287,9 +346,9 @@ impl Hunt {
         }
         *slot = None;
         drop(slot);
-        let off = Card { state: "none", name: String::new() };
+        let off = Card { state: "none", ..Card::default() };
         *card.lock().unwrap() = off.clone();
-        let _ = self.app.emit("engine-about", About { threads: threads(), card: off });
+        let _ = self.app.emit("engine-about", about_now(off));
         self.on_cpu();
     }
 
@@ -310,7 +369,7 @@ impl Hunt {
     }
 
     /// False means the card can no longer be trusted.
-    fn card_loop(&self, gpu: &mut Gpu) -> bool {
+    fn card_loop(&self, gpu: &mut Gpu, card: &Mutex<Card>) -> bool {
         if gpu.set_pattern(self.pat.as_deref()).is_err() || gpu.set_list(None).is_err() {
             return false;
         }
@@ -323,6 +382,15 @@ impl Hunt {
             }
             let Ok((n, seeds)) = gpu.batch() else { return false };
             self.tried.fetch_add(n, Ordering::Relaxed);
+            if let Some(note) = gpu.take_note() {
+                let now = {
+                    let mut c = card.lock().unwrap();
+                    c.note = note;
+                    c.tuning = gpu.tuning();
+                    c.clone()
+                };
+                let _ = self.app.emit("engine-about", about_now(now));
+            }
             // A batch can report a word twice before the card has the updated table; `candidate`
             // keeps the first and passes over the rest. A report that fits nothing is a fault.
             if !seeds.into_iter().all(|seed| self.candidate(seed)) {
@@ -368,7 +436,46 @@ impl Hunt {
 
 #[tauri::command]
 pub fn about(engine: State<Engine>) -> About {
-    About { threads: threads(), card: engine.card.lock().unwrap().clone() }
+    about_now(engine.card.lock().unwrap().clone())
+}
+
+#[tauri::command]
+pub fn engine_details(app: AppHandle, engine: State<Engine>) -> Details {
+    let card = engine.card.lock().unwrap().clone();
+    let tuned = tune_file(&app).ok().and_then(|p| gpu::tuned_for(&p, &card.name, &card.driver));
+    Details { cpu: cpu_name(), threads: threads(), card, tuned }
+}
+
+/// The card is timed again the next time the app starts.
+#[tauri::command]
+pub fn engine_retune(app: AppHandle, engine: State<Engine>) -> Result<(), String> {
+    let card = engine.card.lock().unwrap().clone();
+    gpu::redo(&tune_file(&app)?, &card.name, &card.driver);
+    Ok(())
+}
+
+/// The user's answer to "share this card's speed?". Yes sends the card's name, its driver, the
+/// app version, which build won and the measured speeds, and nothing else. It goes through the
+/// same ask-first wire as the backup, so the Send window shows the exact message first, and
+/// "Don't send" there leaves the question open. No is only written down.
+#[tauri::command(async)]
+pub fn engine_share(app: AppHandle, engine: State<Engine>, backup: State<SharedBackup>, yes: bool) -> Result<(), String> {
+    let card = engine.card.lock().unwrap().clone();
+    let path = tune_file(&app)?;
+    if yes {
+        let t = gpu::tuned_for(&path, &card.name, &card.driver).filter(|t| t.stock_rate > 0.0).ok_or("There is no measured speed for this card yet.")?;
+        backup.lock().unwrap().share(json!({
+            "card": t.card,
+            "driver": t.driver,
+            "app": t.app,
+            "choice": t.choice,
+            "stock_rate": t.stock_rate.round() as u64,
+            "alt_rate": t.alt_rate.round() as u64,
+            "best_rate": t.best_rate.round() as u64,
+        }))?;
+    }
+    gpu::set_shared(&path, &card.name, &card.driver, if yes { "yes" } else { "no" });
+    Ok(())
 }
 
 #[tauri::command]

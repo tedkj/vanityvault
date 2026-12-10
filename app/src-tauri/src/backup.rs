@@ -133,7 +133,8 @@ impl Asking {
     fn approved(&self, path: &str, token: Option<&str>, raw: &str) -> bool {
         // Fetching the locked boxes (`{"after":""}`) and signing out (`{}`) carry no data, only the
         // session pass, so they don't ask. The app's texts say so.
-        if path == "entries/list" || path == "logout" || self.ask.trusted.load(Ordering::SeqCst) {
+        // A shared card speed ("speed") always asks, whatever was ticked for the backup.
+        if path == "entries/list" || path == "logout" || (path != "speed" && self.ask.trusted.load(Ordering::SeqCst)) {
             return true;
         }
         let id = self.ask.next.fetch_add(1, Ordering::SeqCst);
@@ -254,6 +255,12 @@ fn strong(password: &str) -> Result<(), String> {
 impl Backup {
     pub fn new(wire: Box<dyn Wire>) -> Self {
         Self { wire, session: None }
+    }
+
+    /// A card's measured speed, when the user chose to share it (see engine.rs). No account is
+    /// involved. It travels the same wire as everything else, so the Send window shows it first.
+    pub fn share(&self, body: Value) -> Result<(), String> {
+        self.wire.call("speed", None, body).map(|_| ()).map_err(|e| e.message)
     }
 
     pub fn username(&self) -> Option<&str> {

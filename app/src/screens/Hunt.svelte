@@ -8,6 +8,14 @@
 
   let { about, onOpenVault }: { about: About; onOpenVault: () => void } = $props();
 
+  // The card's name without its maker, which sits on the drawing as a pill: "NVIDIA GeForce RTX 5080" -> "GeForce RTX 5080".
+  const cardModel = (name: string) =>
+    name
+      .replace(/\((R|TM|C)\)/gi, '')
+      .replace(/^\s*(NVIDIA|AMD|Advanced Micro Devices,? Inc\.?|Intel)\s+/i, '')
+      .replace(/\s+/g, ' ')
+      .trim() || name;
+
   const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
   const LEN = 44;
 
@@ -298,8 +306,13 @@
         cpu={!onGpu}
         gpu={onGpu}
         gpuBusy={!onGpu && about.card.state === 'starting'}
+        gpuTuning={onGpu && about.card.tuning}
+        gpuVendor={onGpu ? about.card.vendor : ''}
+        gpuChanged={about.card.changed}
+        cpuVendor={/intel/i.test(about.cpu) ? 'intel' : /amd/i.test(about.cpu) ? 'amd' : ''}
         cpuNote={onGpu ? 'checks every find' : `${about.threads} threads working`}
-        gpuNote={onGpu ? about.card.name : about.card.state === 'starting' ? 'compiling shaders' : 'not in use'}
+        gpuBadge={onGpu && !about.card.tuning ? about.card.note : ''}
+        gpuNote={onGpu ? cardModel(about.card.name) : about.card.state === 'starting' ? 'compiling shaders' : 'not in use'}
       />
     </div>
     <div class="bar">

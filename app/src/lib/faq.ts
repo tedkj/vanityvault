@@ -23,7 +23,7 @@ export const FAQ: Faq = [
         q: 'Does it touch my wallet or my money?',
         a: [
           'No. VanityVault never connects to Solana, can’t see balances and can’t send or sign anything. It never asks for your wallet or your recovery phrase and has nowhere to type one. Anyone who asks for your recovery phrase “for VanityVault” is a scammer.',
-          'The app only goes online for VanityCloud, and only when you use it.',
+          'The app goes online for two things, and only if you choose them: VanityCloud, the backup, and sharing your graphics card’s speed from the Engine window. Either way it shows you the exact message before it sends it.',
         ],
       },
       {

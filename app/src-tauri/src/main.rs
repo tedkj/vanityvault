@@ -12,6 +12,11 @@ use std::sync::{Arc, Mutex};
 use tauri::Manager;
 
 fn main() {
+    // A second copy of this program, started by the engine to compile the card's second build
+    // without holding up the hunt (see gpu.rs). It does that and exits.
+    if std::env::args().nth(1).as_deref() == Some(gpu::SECOND_ARG) {
+        std::process::exit(if gpu::build_second().is_ok() { 0 } else { 1 });
+    }
     tauri::Builder::default()
         .setup(|app| {
             let path = app.path().app_local_data_dir()?.join("vault.json");
@@ -31,6 +36,9 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             engine::about,
+            engine::engine_details,
+            engine::engine_retune,
+            engine::engine_share,
             engine::hunt_estimate,
             engine::hunt_start,
             engine::hunt_stop,

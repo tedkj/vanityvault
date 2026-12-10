@@ -26,8 +26,8 @@ To double-check your download, run this in PowerShell. The hash should match the
 page, and the signature should say `Valid`:
 
 ```powershell
-Get-FileHash .\VanityVault_0.3.4_x64-setup.exe
-Get-AuthenticodeSignature .\VanityVault_0.3.4_x64-setup.exe | Format-List
+Get-FileHash .\VanityVault_0.3.5_x64-setup.exe
+Get-AuthenticodeSignature .\VanityVault_0.3.5_x64-setup.exe | Format-List
 ```
 
 ## How your keys stay safe
@@ -57,6 +57,31 @@ Get-AuthenticodeSignature .\VanityVault_0.3.4_x64-setup.exe | Format-List
 - **You see everything that's sent.** Before the app sends anything with your data in it, it shows
   you the exact message, byte for byte, and waits for you to click Send. The website shows a real
   account exactly as the server stores it.
+- **The app goes online for two things, both only if you choose them.** VanityCloud, the backup,
+  and sharing your graphics card's speed (below). There is no updater and no telemetry.
+
+## The graphics card tunes itself
+
+Which build of the key program is fastest depends on the card. NVIDIA's compiler can be held to 128
+registers a thread: measured, that is 26% faster on an RTX 2060 SUPER and 4% on an RTX 5080. So the
+app doesn't guess. On a card it hasn't met, it builds that second version while the first hunt
+runs, proves it against the processor the same way as the first, lets the two take turns on real
+batches for about 20 seconds and keeps the faster. The answer is remembered per card, driver and
+app version in `tune.json` next to the vault file, and a new driver or card is timed again by
+itself. Both builds are the same source, `kernel/grind.cl`; only the compiler option differs.
+
+- **A second copy of the app does the compiling.** While a graphics driver compiles a program it
+  has never seen, it holds up every other call in that process, which would stall the hunt for a
+  minute or two. So the app starts a copy of itself with `--build-second`. That copy compiles the
+  build, which leaves it in the driver's cache, and exits. It opens no window, no vault and no
+  connection (`build_second` in `gpu.rs`, called first thing in `main.rs`).
+- **The Engine window** (the arrow on the Engine card) shows the processor, the card, its driver,
+  both speeds and which build is in use, and can have the card timed again.
+- **Sharing the card's speed is a question, asked once.** If you say yes, the app sends the card's
+  name, its driver version, the app version, which build won and the measured speeds, so the website
+  can show honest expected speeds. No account, nothing about you, your vault or your keys, and the
+  server doesn't store the sender's address. Like every request, you see the exact message before
+  it goes. The server side is the `speed` call in `api/src/index.ts`.
 
 ## Start from a clean PC
 
@@ -78,8 +103,8 @@ carries that exe as `VanityVault_<version>_unsigned.exe`. With the
 [GitHub CLI](https://cli.github.com):
 
 ```sh
-gh attestation verify VanityVault_0.3.4_unsigned.exe --repo tedkj/vanityvault \
-  --signer-workflow tedkj/vanityvault/.github/workflows/build.yml --source-ref refs/tags/v0.3.4
+gh attestation verify VanityVault_0.3.5_unsigned.exe --repo tedkj/vanityvault \
+  --signer-workflow tedkj/vanityvault/.github/workflows/build.yml --source-ref refs/tags/v0.3.5
 ```
 
 The installer holds the same exe with a code signature added, and nothing else changed. Windows can
@@ -87,7 +112,7 @@ show that: the hash below leaves the signature out, so it is the same for the un
 the `VanityVault.exe` you installed.
 
 ```powershell
-(Get-AppLockerFileInformation .\VanityVault_0.3.4_unsigned.exe).Hash
+(Get-AppLockerFileInformation .\VanityVault_0.3.5_unsigned.exe).Hash
 (Get-AppLockerFileInformation "$env:LOCALAPPDATA\Programs\VanityVault\VanityVault.exe").Hash
 ```
 

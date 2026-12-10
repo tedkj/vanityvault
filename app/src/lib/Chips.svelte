@@ -1,7 +1,34 @@
 <script lang="ts">
   // Decoration: a processor and a graphics card with data running in and out while they work.
   // `gpuBusy` is the one-time shader compile: the card sits shaded behind an estimate and its caption pulses.
-  let { cpu, gpu, gpuBusy, cpuNote, gpuNote }: { cpu: boolean; gpu: boolean; gpuBusy: boolean; cpuNote: string; gpuNote: string } = $props();
+  // `gpuTuning` is the engine finding the card's fastest build while it hunts: a small box sits in front of the card.
+  // `gpuBadge` is the outcome ("tuned +4%"): a small pill on the card's top right corner.
+  // `cpuVendor` and `gpuVendor` put the maker's name on each chip's top left corner. `gpuChanged` says what is new since the card was last timed.
+  type Maker = '' | 'nvidia' | 'amd' | 'intel';
+  let {
+    cpu,
+    gpu,
+    gpuBusy,
+    gpuTuning = false,
+    gpuBadge = '',
+    gpuVendor = '',
+    cpuVendor = '',
+    gpuChanged = '',
+    cpuNote,
+    gpuNote,
+  }: {
+    cpu: boolean;
+    gpu: boolean;
+    gpuBusy: boolean;
+    gpuTuning?: boolean;
+    gpuBadge?: string;
+    gpuVendor?: Maker;
+    cpuVendor?: Maker;
+    gpuChanged?: '' | 'driver' | 'card';
+    cpuNote: string;
+    gpuNote: string;
+  } = $props();
+  const MAKER = { nvidia: 'NVIDIA', amd: 'AMD', intel: 'Intel', '': '' } as const;
 
   const side = [46, 62, 78, 94];
   const upDown = [80, 100, 120];
@@ -34,11 +61,21 @@
       <rect class="die" x="78" y="48" width="44" height="44" rx="6" />
       <text x="100" y="74">CPU</text>
     </svg>
+    {#if cpuVendor}<span class="maker cpu {cpuVendor}">{MAKER[cpuVendor]}</span>{/if}
     <figcaption>{cpuNote}</figcaption>
   </figure>
 
-  <figure class:on={gpu} class:busy={gpuBusy}>
+  <figure class:on={gpu} class:busy={gpuBusy} class:tuning={gpuTuning}>
     {#if gpuBusy}<div class="eta"><span class="label">ETA</span>2&ndash;4 minutes</div>{/if}
+    {#if gpuTuning}
+      <div class="tune">
+        <span class="label"><i></i>Tuning</span>
+        {gpuChanged === 'driver' ? 'new driver: finding its fastest setting' : gpuChanged === 'card' ? 'new card: finding its fastest setting' : 'finding this card\u2019s fastest setting'}
+      </div>
+    {/if}
+    <div class="art">
+    {#if gpuVendor && !gpuBusy}<span class="maker {gpuVendor}">{MAKER[gpuVendor]}</span>{/if}
+    {#if gpuBadge}<span class="badge">{gpuBadge}</span>{/if}
     <svg viewBox="0 0 240 140" aria-hidden="true">
       {#each lanes as x, i}
         <path class="wire" d="M{x} 112V140" />
@@ -58,7 +95,8 @@
       {/each}
       <text x="124" y="70">GPU</text>
     </svg>
-    <figcaption class:busy-pulse={gpuBusy}>{gpuNote}</figcaption>
+    </div>
+    <figcaption class:busy-pulse={gpuBusy} title={gpuNote}>{gpuNote}</figcaption>
   </figure>
 </div>
 
@@ -72,8 +110,12 @@
     opacity: 0.38;
     transition: opacity 0.5s;
   }
+  /* The drawing sits over the middle of its caption, however long the card's name is. */
   figure {
     position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
   }
   figure.on,
   figure.busy {
@@ -84,6 +126,95 @@
   }
   .busy text {
     opacity: 0;
+  }
+  .art {
+    position: relative;
+  }
+  .badge {
+    position: absolute;
+    top: 13px;
+    right: -4px;
+    z-index: 1;
+    padding: 3px 8px;
+    white-space: nowrap;
+    font-family: var(--mono);
+    font-size: 9.5px;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--green);
+    background: rgba(8, 9, 11, 0.92);
+    border: 1px solid rgba(20, 241, 149, 0.45);
+    border-radius: 999px;
+    box-shadow: 0 0 14px rgba(20, 241, 149, 0.16);
+  }
+  .maker {
+    position: absolute;
+    top: 13px;
+    left: -4px;
+    z-index: 1;
+    padding: 3px 8px;
+    white-space: nowrap;
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    background: rgba(8, 9, 11, 0.92);
+    border: 1px solid currentColor;
+    border-radius: 999px;
+  }
+  /* The same height as the card's pill, so the two read as a pair. */
+  .maker.cpu {
+    top: 13px;
+    left: 0;
+  }
+  .maker.nvidia {
+    color: #76b900;
+  }
+  .maker.amd {
+    color: #ed1c24;
+  }
+  .maker.intel {
+    color: #3fa9f5;
+  }
+  .tuning svg {
+    opacity: 0.4;
+  }
+  .tune {
+    position: absolute;
+    left: 50%;
+    top: calc(50% - 13px);
+    transform: translate(-50%, -50%);
+    z-index: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 3px;
+    padding: 9px 14px;
+    white-space: nowrap;
+    font-size: 12.5px;
+    color: var(--text);
+    background: rgba(8, 9, 11, 0.88);
+    border: 1px solid rgba(25, 211, 243, 0.4);
+    border-radius: 12px;
+    box-shadow: 0 0 24px rgba(25, 211, 243, 0.14);
+  }
+  .tune .label {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .tune i {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--cyan);
+    box-shadow: 0 0 10px var(--cyan);
+    animation: rec 1.4s ease-in-out infinite;
+  }
+  @keyframes rec {
+    50% {
+      opacity: 0.25;
+    }
   }
   .eta {
     position: absolute;
@@ -105,6 +236,10 @@
     overflow: visible;
   }
   figcaption {
+    white-space: nowrap;
+    max-width: 250px;
+    overflow: hidden;
+    text-overflow: ellipsis;
     font-family: var(--mono);
     font-size: 12.5px;
     letter-spacing: 0.1em;
