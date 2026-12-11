@@ -60,8 +60,17 @@ function sub<T>(name: string, cb: (p: T) => void): () => void {
 }
 
 // The browser preview's stand-ins for the card and its timing.
-const previewCard: Card = { state: 'ready', name: 'Preview card (no real keys)', note: '', tuning: true, driver: '600.00', vendor: 'nvidia', changed: 'driver' };
-const previewTuned: Tuned = { card: previewCard.name, driver: '600.00', app: '0.0.0', choice: 'reg128', stock_rate: 18.2e6, alt_rate: 21.5e6, best_rate: 21.6e6, at: 1796900000, problem: '', shared: '', redo: false };
+const previewCard: Card = { state: 'ready', name: 'Preview card (no real keys)', note: 'tuned +4%', tuning: false, driver: '600.00', vendor: 'nvidia', changed: '' };
+const previewTuned: Tuned = { card: previewCard.name, driver: '600.00', app: '0.0.0', choice: 'reg128', stock_rate: 137.3e6, alt_rate: 143.0e6, best_rate: 142.9e6, at: 1796900000, problem: '', shared: '', redo: false };
+
+// The film in local/video drives the stand-in through two hooks, in the browser preview only:
+// `__card` patches the card as the window sees it (to show a tuning run), `__findNow` ends the hunt.
+const aboutCbs = new Set<(a: About) => void>();
+if (!inTauri)
+  (window as unknown as Record<string, unknown>).__card = (patch: Partial<Card>) => {
+    Object.assign(previewCard, patch);
+    aboutCbs.forEach((cb) => cb({ threads: 15, cpu: 'Preview Processor 9000', card: { ...previewCard } }));
+  };
 
 const real = {
   about: () => invoke<About>('about'),
@@ -196,8 +205,9 @@ function mock(): typeof real {
     engineRetune: async () => void (previewTuned.redo = true),
     engineShare: async (yes) => void (previewTuned.shared = yes ? 'yes' : 'no'),
     onAbout: (cb) => {
-      const id = setTimeout(() => ((ready = true), cb({ threads: 15, cpu: 'Preview Processor 9000', card: previewCard })), 12000);
-      return () => clearTimeout(id);
+      aboutCbs.add(cb);
+      const id = setTimeout(() => ((ready = true), cb({ threads: 15, cpu: 'Preview Processor 9000', card: { ...previewCard } })), 12000);
+      return () => (clearTimeout(id), aboutCbs.delete(cb));
     },
     estimate: async (s, e, _c, list, soonTries) => est(s, e, list, soonTries),
     start: async (s, e, _c, list) => {
@@ -209,9 +219,10 @@ function mock(): typeof real {
       clearInterval(timer);
       let tried = 0;
       const t0 = performance.now();
-      const goal = -Math.log(1 - Math.random()) * mean;
+      let goal = -Math.log(1 - Math.random()) * mean;
+      (window as unknown as Record<string, unknown>).__findNow = () => (goal = 0);
       timer = window.setInterval(() => {
-        const rate = ready ? 131e6 + (Math.random() - 0.5) * 4e6 : 1.02e6 + (Math.random() - 0.5) * 6e4;
+        const rate = ready ? 143e6 + (Math.random() - 0.5) * 3e6 : 1.02e6 + (Math.random() - 0.5) * 6e4;
         tried += rate / 4;
         // Every couple of seconds the preview pretends a list word was found.
         if (words.length && ++beat % 7 === 0) {
