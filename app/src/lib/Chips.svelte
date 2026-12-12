@@ -264,7 +264,7 @@
     stroke: rgba(255, 255, 255, 0.16);
   }
   .die {
-    fill: #07090c;
+    fill: #101216;
     stroke: url(#chipg);
     stroke-width: 1.2;
   }
@@ -279,7 +279,7 @@
     text-anchor: middle;
   }
   .ring {
-    fill: #07090c;
+    fill: #101216;
     stroke: rgba(255, 255, 255, 0.14);
   }
   .blade {

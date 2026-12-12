@@ -174,7 +174,7 @@
     transform: translateX(-50%);
     border: 1px solid rgba(20, 241, 149, 0.45);
     border-radius: 50%;
-    background: #0b0d10;
+    background: var(--ink2);
     color: var(--green);
     box-shadow: 0 0 18px rgba(20, 241, 149, 0.25);
     animation: nudge 1.6s ease-in-out infinite;

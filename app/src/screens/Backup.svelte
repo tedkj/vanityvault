@@ -492,7 +492,7 @@
     stroke-linecap: round;
   }
   .steps .lit {
-    fill: #07090c;
+    fill: #101216;
     stroke: url(#bkg);
     stroke-width: 1.2;
   }

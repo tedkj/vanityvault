@@ -322,7 +322,7 @@
 
     <div class="stats">
       <div class="stat"><div class="label">Tried</div><b>{big(tried)}</b></div>
-      <div class="stat"><div class="label">{mean ? 'Typical wait' : 'A list find every'}</div><b>{rate ? wait(typical / rate) : 'measuring'}</b></div>
+      <div class="stat"><div class="label">{mean ? 'Typical wait' : 'A list find every'}</div><b>{rate ? wait(typical / rate).replace('about ', '') : 'measuring'}</b></div>
       <div class="stat"><div class="label">Chance so far</div><b>{Math.round(chance * 100)}%</b></div>
       <div class="stat"><div class="label">Time</div><b>{clock(elapsedMs)}</b></div>
     </div>
@@ -764,7 +764,7 @@
     border: 1px solid var(--line);
     border-radius: 20px;
     padding: 26px 28px;
-    background: linear-gradient(180deg, #0d1014, #090b0e);
+    background: linear-gradient(180deg, #171a20, #121418);
     position: relative;
     animation: land 0.7s var(--ease);
   }
