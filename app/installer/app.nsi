@@ -26,6 +26,18 @@ ManifestDPIAware true
   !finalize '${SIGN_WITH} -File "%1"' = 0
 !endif
 
+; GitHub's two builds (.github/workflows/build.yml), so that the uninstaller and the installer are
+; attested like the exe and only signed afterwards:
+;   /DUNINST_OUT=<file>  keeps a copy of the uninstaller as built, unsigned;
+;   /DUNINST_IN=<file>   packs that uninstaller once it is signed. swap.ps1 first checks that it
+;                        is the uninstaller built right here plus a signature, or the build fails.
+!ifdef UNINST_OUT
+  !uninstfinalize 'cmd /c copy /y "%1" "${UNINST_OUT}"' = 0
+!endif
+!ifdef UNINST_IN
+  !uninstfinalize '"$%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${__FILEDIR__}\swap.ps1" -Built "%1" -Signed "${UNINST_IN}"' = 0
+!endif
+
 !define NAME "VanityVault"
 !define PUBLISHER "Ted K. Johansen"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${NAME}"
@@ -56,6 +68,26 @@ VIAddVersionKey "LegalCopyright" "${PUBLISHER}"
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
+
+; VanityVault's window is drawn by Microsoft's WebView2 Runtime. Windows 11 has it; a server or a
+; stripped-down Windows 10 may not. Its version is in the registry when it is installed (for
+; every user, or for this one). When it is missing the installer says so and offers Microsoft's
+; download page; the install itself carries on either way, and the app repeats the message.
+!define WEBVIEW2 "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+Function .onInit
+  SetRegView 32
+  ReadRegStr $R0 HKLM "SOFTWARE\Microsoft\EdgeUpdate\Clients\${WEBVIEW2}" "pv"
+  SetRegView lastused
+  ${If} $R0 == ""
+  ${OrIf} $R0 == "0.0.0.0"
+    ReadRegStr $R0 HKCU "Software\Microsoft\EdgeUpdate\Clients\${WEBVIEW2}" "pv"
+  ${EndIf}
+  ${If} $R0 == ""
+  ${OrIf} $R0 == "0.0.0.0"
+    MessageBox MB_YESNO|MB_ICONINFORMATION "${NAME} needs Microsoft's WebView2 Runtime, and this PC doesn't have it.$\n$\nOpen Microsoft's download page now? Pick the $\"Evergreen Bootstrapper$\" there. You can carry on installing ${NAME} meanwhile." /SD IDNO IDNO +2
+      ExecShell "open" "https://developer.microsoft.com/microsoft-edge/webview2/"
+  ${EndIf}
+FunctionEnd
 
 ; Started by an updater (/RUN): start VanityVault, whichever version is in place.
 Function RestartIfAsked

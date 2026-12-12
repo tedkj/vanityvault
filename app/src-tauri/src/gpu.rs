@@ -457,7 +457,7 @@ impl Gpu {
             all.retain(|x| !(x.card == t.card && x.driver == t.driver && x.app == t.app));
             all.push(t);
             if let Ok(text) = serde_json::to_string_pretty(&all) {
-                let _ = std::fs::write(path, text);
+                put(path, &text);
             }
         }
     }
@@ -708,13 +708,22 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+/// Writes the records to a new file and renames it over the old one, so a crash halfway leaves
+/// the old records and not half of the new ones.
+fn put(path: &Path, text: &str) {
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 /// Changes this card's record under this app version, if there is one.
 fn edit(path: &Path, card: &str, driver: &str, change: impl FnOnce(&mut Tuned)) {
     let mut all = remembered(path);
     if let Some(t) = all.iter_mut().find(|t| t.card == card && t.driver == driver && t.app == env!("CARGO_PKG_VERSION")) {
         change(t);
         if let Ok(text) = serde_json::to_string_pretty(&all) {
-            let _ = std::fs::write(path, text);
+            put(path, &text);
         }
     }
 }

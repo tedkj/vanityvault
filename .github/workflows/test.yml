@@ -1,0 +1,62 @@
+# Runs the tests on every push to main and on every pull request, on GitHub's own machine.
+# Kept apart from build.yml: nothing here signs, attests or publishes, and a problem with a test
+# runner can never stand in the way of a release build.
+#
+# GitHub's machines have no graphics card, so the tests that need one (marked `ignore` in gpu.rs)
+# are not run here. They are run on a real card before each release.
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  app:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24.13.0
+
+      - name: Rust 1.99.1
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --no-self-update
+          rustup default 1.99.1
+
+      # The core is compiled around the built interface, so that comes first.
+      - name: Interface
+        working-directory: app
+        run: |
+          npm ci
+          npm run check
+          npm run build
+
+      - name: Core
+        working-directory: app/src-tauri
+        run: cargo test --release --locked
+
+  api:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24.13.0
+
+      # Starts the server on the runner with an empty throwaway database. Nothing talks to Cloudflare.
+      - name: Server
+        working-directory: api
+        run: |
+          npm ci
+          node test/run.mjs

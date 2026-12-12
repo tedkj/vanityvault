@@ -11,10 +11,16 @@ you show it to them.
 
 ## Download
 
-Get the installer from the [latest release](https://github.com/tedkj/vanityvault/releases/latest).
-It needs Windows 10 or 11 and installs for your Windows user only, so no admin rights are needed.
+Get it from the [latest release](https://github.com/tedkj/vanityvault/releases/latest), as an
+installer (`..._x64-setup.exe`) or as a portable exe that needs no installing (`..._portable.exe`).
+Both hold the same program and keep the vault in the same place. It needs Windows 10 or 11, and
+the installer installs for your Windows user only, so no admin rights are needed.
 
-The installer is code signed. Windows shows the publisher as "Open Source Developer Ted Kenneth
+The window is drawn by Microsoft's WebView2 Runtime, which Windows 11 and current Windows 10 have.
+On a PC without it (a server, a stripped-down Windows), the installer and the app both say so and
+point to Microsoft's download.
+
+Both files are code signed. Windows shows the publisher as "Open Source Developer Ted Kenneth
 Johansen" (the certificate's standard wording of the maker's full name). The certificate is new, so
 Windows may say "Windows protected your PC" for a while: click "More info", check the publisher,
 then "Run anyway". If it says "Unknown publisher", don't run it.
@@ -45,7 +51,12 @@ Get-AuthenticodeSignature .\VanityVault_0.3.6_x64-setup.exe | Format-List
   is the only other way in. Neither is stored anywhere.
 - **A key only leaves the vault on purpose.** Showing a secret key, copying it or saving it as a
   file asks for your vault password again, every time, and the vault locks itself after 15 minutes
-  without use. A saved key file is plain text: from then on, keeping it safe is up to you.
+  without use. That clock runs in the app's core, not in its window, which only reports clicks
+  and key presses (`watch_idle` in `engine.rs`). A saved key file is plain text: from then on,
+  keeping it safe is up to you.
+- **One copy at a time.** Two running copies would each hold their own copy of the vault and
+  overwrite each other's finds, so a second one says "VanityVault is already open" and closes
+  (`single.rs`).
 - **A swapped vault file is noticed.** Every save seals a counter and a fingerprint of the key list
   into the vault file, and the PC remembers the last counter in another folder. If a key is cut out
   of the file, or an older copy of the file comes back, the app says so when you open it. It warns
@@ -58,7 +69,9 @@ Get-AuthenticodeSignature .\VanityVault_0.3.6_x64-setup.exe | Format-List
   you the exact message, byte for byte, and waits for you to click Send. The website shows a real
   account exactly as the server stores it.
 - **The app goes online for two things, both only if you choose them.** VanityCloud, the backup,
-  and sharing your graphics card's speed (below). There is no updater and no telemetry.
+  and sharing your graphics card's speed (below). There is no updater and no telemetry. The
+  released app always talks to `api.vanityvault.no`: no setting or environment variable can point
+  it at another server (a debug build you make yourself reads `VANITYVAULT_API`, for development).
 
 ## The graphics card tunes itself
 
@@ -96,25 +109,44 @@ what you type and what is in memory. The app can't see that, and it can't fix it
 
 ## Check that the app matches this code
 
-From 0.3.0 on, the app inside the installer is not built on the maker's PC. GitHub builds it from
-the tagged commit with [`.github/workflows/build.yml`](.github/workflows/build.yml) and attests it:
-a signed statement, kept by GitHub, that these exact bytes came from that commit. Each release
-carries that exe as `VanityVault_<version>_unsigned.exe`. With the
-[GitHub CLI](https://cli.github.com):
+Nothing in a release is built on the maker's PC. GitHub builds every part from the tagged commit
+with [`.github/workflows/build.yml`](.github/workflows/build.yml) and attests it: a signed
+statement, kept by GitHub, that these exact bytes came from that commit. The maker's PC only adds
+the code signatures. (From 0.3.0 that held for the app exe; from 0.3.6 it holds for the
+uninstaller and the installer too.)
+
+Each release carries every file as GitHub built it, next to the signed one you download:
+
+| As GitHub built it | Signed |
+|---|---|
+| `VanityVault_<version>_x64-setup_unsigned.exe` | `VanityVault_<version>_x64-setup.exe`, the installer |
+| `VanityVault_<version>_unsigned.exe` | `VanityVault_<version>_portable.exe`, also the `VanityVault.exe` the installer installs |
+| `VanityVault_<version>_uninstall_unsigned.exe` | the `uninstall.exe` the installer installs |
+
+You can check a download before you run anything. First, that GitHub built the unsigned file from
+this code, with the [GitHub CLI](https://cli.github.com):
 
 ```sh
-gh attestation verify VanityVault_0.3.6_unsigned.exe --repo tedkj/vanityvault \
+gh attestation verify VanityVault_0.3.6_x64-setup_unsigned.exe --repo tedkj/vanityvault \
   --signer-workflow tedkj/vanityvault/.github/workflows/build.yml --source-ref refs/tags/v0.3.6
 ```
 
-The installer holds the same exe with a code signature added, and nothing else changed. Windows can
-show that: the hash below leaves the signature out, so it is the same for the unsigned exe and for
-the `VanityVault.exe` you installed.
+Then, that the signed file is that same file with only a signature added. Windows can show that:
+the hash below covers every byte of a program except its signature, so the two lines must print
+the same.
 
 ```powershell
-(Get-AppLockerFileInformation .\VanityVault_0.3.6_unsigned.exe).Hash
-(Get-AppLockerFileInformation "$env:LOCALAPPDATA\Programs\VanityVault\VanityVault.exe").Hash
+(Get-AppLockerFileInformation .\VanityVault_0.3.6_x64-setup_unsigned.exe).Hash
+(Get-AppLockerFileInformation .\VanityVault_0.3.6_x64-setup.exe).Hash
 ```
+
+The same two steps work for the portable exe (against `VanityVault_0.3.6_unsigned.exe`), and
+after installing, for `VanityVault.exe` and `uninstall.exe` in
+`%LOCALAPPDATA%\Programs\VanityVault`.
+
+The installer is built in a second run of the same workflow, around the signed exe and the signed
+uninstaller. Before it packs them, that run checks each one itself: that it is a file the first
+run attested for this tag, plus a signature by the release certificate.
 
 ## What's in this repository
 
@@ -123,7 +155,7 @@ the `VanityVault.exe` you installed.
 | `app/` | The desktop app: a Rust core (`src-tauri/`) and a Svelte interface (`src/`), built with Tauri 2. |
 | `app/src-tauri/kernel/` | The program the graphics card runs. `gen/make.py` rebuilds it from scratch, so you can check it comes out byte for byte the same. |
 | `api/` | The VanityCloud server: a Cloudflare Worker with a D1 database. It stores locked data only. |
-| `.github/workflows/` | The build that GitHub runs for every release, and attests. |
+| `.github/workflows/` | The builds GitHub runs and attests for every release (`build.yml`), and the tests it runs on every push (`test.yml`). |
 
 ## Building it yourself
 
@@ -155,7 +187,9 @@ cd ../../api
 node test/run.mjs                     # the server, against a throwaway database on your PC
 ```
 
-The tests write only inside `target/` and never open a real vault.
+The tests write only inside `target/` and never open a real vault. GitHub runs the first and the
+last of these on every push; its machines have no graphics card, so the card checks are run on a
+real one before each release.
 
 ## License
 

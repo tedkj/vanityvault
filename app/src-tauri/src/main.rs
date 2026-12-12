@@ -6,6 +6,7 @@ mod engine;
 mod gpu;
 mod list;
 mod pattern;
+mod single;
 mod vault;
 
 use std::sync::{Arc, Mutex};
@@ -16,6 +17,23 @@ fn main() {
     // without holding up the hunt (see gpu.rs). It does that and exits.
     if std::env::args().nth(1).as_deref() == Some(gpu::SECOND_ARG) {
         std::process::exit(if gpu::build_second().is_ok() { 0 } else { 1 });
+    }
+    // Two running copies would each keep their own copy of the vault and overwrite each other's
+    // finds on disk, so the second one says so and closes.
+    let _only = match single::claim() {
+        Some(held) => held,
+        None => {
+            single::say("VanityVault is already open.");
+            return;
+        }
+    };
+    // The window is drawn by Microsoft's WebView2 Runtime. Windows 11 has it; a server or a
+    // stripped-down Windows 10 may not, and without this the app would close without a word.
+    if tauri::webview_version().is_err() {
+        single::say(
+            "VanityVault needs Microsoft's WebView2 Runtime, and this PC doesn't have it.\n\nGet the \"Evergreen Bootstrapper\" from developer.microsoft.com/microsoft-edge/webview2, install it, and start VanityVault again.",
+        );
+        return;
     }
     tauri::Builder::default()
         .setup(|app| {
@@ -31,6 +49,7 @@ fn main() {
             app.manage::<backup::SharedBackup>(Mutex::new(backup::Backup::new(Box::new(wire))));
             let engine = engine::Engine::default();
             engine.warm_up(app.handle().clone());
+            engine.watch_idle(app.handle().clone());
             app.manage(engine);
             Ok(())
         })
@@ -39,6 +58,7 @@ fn main() {
             engine::engine_details,
             engine::engine_retune,
             engine::engine_share,
+            engine::engine_touch,
             engine::hunt_estimate,
             engine::hunt_start,
             engine::hunt_stop,

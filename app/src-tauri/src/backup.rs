@@ -63,12 +63,18 @@ pub struct Http {
 }
 
 impl Http {
-    /// `VANITYVAULT_API` can point the app at another server, for development: an https address,
-    /// or plain http on this PC only.
+    /// In a debug build, `VANITYVAULT_API` can point the app at another server, for development:
+    /// an https address, or plain http on this PC only. A release build always talks to `API`:
+    /// nothing in a user's environment can send the backup somewhere else.
     pub fn from_env() -> Self {
-        let local = |u: &str| u.starts_with("http://127.0.0.1:") || u.starts_with("http://localhost:");
-        let base = std::env::var("VANITYVAULT_API").ok().filter(|u| u.starts_with("https://") || local(u)).unwrap_or_else(|| API.into());
-        Self::new(&base)
+        #[cfg(debug_assertions)]
+        {
+            let local = |u: &str| u.starts_with("http://127.0.0.1:") || u.starts_with("http://localhost:");
+            if let Some(base) = std::env::var("VANITYVAULT_API").ok().filter(|u| u.starts_with("https://") || local(u)) {
+                return Self::new(&base);
+            }
+        }
+        Self::new(API)
     }
 
     pub fn new(base: &str) -> Self {

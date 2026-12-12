@@ -88,21 +88,22 @@
     status = 'locked';
   }
 
-  // The vault locks itself after 15 minutes without a click or a key press. A running hunt keeps
-  // it open, since every find has to go into the vault.
-  const IDLE_MS = 15 * 60 * 1000;
-  let touched = Date.now();
-  let ticked = 0;
-  const touch = () => (touched = Date.now());
-  $effect(() => {
-    const offTick = engine.onTick(() => (ticked = Date.now()));
-    const timer = window.setInterval(() => {
-      const hunting = Date.now() - ticked < 5000;
-      if (hunting) touch();
-      else if (status === 'open' && Date.now() - touched > IDLE_MS) lock();
-    }, 20000);
-    return () => (offTick(), clearInterval(timer));
-  });
+  // The vault locks itself after 15 minutes without a click or a key press. The clock is in the
+  // core (engine.rs): the window only reports activity, at most every few seconds, and is told
+  // when the core has locked the vault.
+  let told = 0;
+  const touch = () => {
+    if (Date.now() - told < 5000) return;
+    told = Date.now();
+    engine.touch();
+  };
+  $effect(() =>
+    engine.onLocked(() => {
+      entries = [];
+      reset();
+      status = 'locked';
+    }),
+  );
 </script>
 
 <svelte:window onpointerdown={touch} onkeydown={touch} onwheel={touch} />

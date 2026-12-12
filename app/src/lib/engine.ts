@@ -102,6 +102,9 @@ const real = {
   vaultCheck: (password: string) => invoke<void>('vault_check', { password }),
   vaultDestroy: (password: string) => invoke<void>('vault_destroy', { password }),
   lock: () => invoke<void>('vault_lock'),
+  // The idle lock is the core's: the window reports clicks and keys, and hears when it locked.
+  touch: () => invoke<void>('engine_touch'),
+  onLocked: (cb: () => void) => sub<null>('vault-locked', () => cb()),
   list: () => invoke<Entry[]>('vault_list'),
   // Showing, copying or saving a secret key asks for the vault password again, checked in the core.
   secret: (address: string, password: string) => invoke<string>('vault_secret', { address, password }),
@@ -274,6 +277,8 @@ function mock(): typeof real {
     vaultAccept: async () => {
       status = 'open';
     },
+    touch: async () => {},
+    onLocked: () => () => {},
     lock: async () => {
       clearInterval(timer);
       status = 'locked';

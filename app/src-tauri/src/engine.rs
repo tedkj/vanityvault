@@ -163,12 +163,28 @@ pub struct Engine {
     run: Mutex<Option<Arc<AtomicBool>>>,
     gpu: Arc<Mutex<Option<Gpu>>>,
     card: Arc<Mutex<Card>>,
+    /// The last click, key press or scroll the window reported.
+    touched: Arc<Mutex<Instant>>,
+}
+
+/// The vault locks itself after this long without a click or a key press in the window.
+const IDLE: Duration = Duration::from_secs(15 * 60);
+
+fn lock_due(open: bool, idle: Duration) -> bool {
+    open && idle >= IDLE
+}
+
+/// Stops any hunt, locks the vault and drops the backup session, which holds opened keys of its own.
+fn lock_all(engine: &Engine, vault: &SharedVault, backup: &SharedBackup) {
+    engine.stop();
+    vault.lock().unwrap().lock();
+    backup.lock().unwrap().forget();
 }
 
 impl Default for Engine {
     fn default() -> Self {
         let card = Card { state: "starting", ..Card::default() };
-        Self { run: Mutex::default(), gpu: Arc::default(), card: Arc::new(Mutex::new(card)) }
+        Self { run: Mutex::default(), gpu: Arc::default(), card: Arc::new(Mutex::new(card)), touched: Arc::new(Mutex::new(Instant::now())) }
     }
 }
 
@@ -177,6 +193,40 @@ impl Engine {
         if let Some(run) = self.run.lock().unwrap().take() {
             run.store(false, Ordering::SeqCst);
         }
+    }
+
+    fn touch(&self) {
+        *self.touched.lock().unwrap() = Instant::now();
+    }
+
+    fn hunting(&self) -> bool {
+        self.run.lock().unwrap().as_ref().is_some_and(|run| run.load(Ordering::SeqCst))
+    }
+
+    /// The idle lock. The clock is here in the core, so a window that hangs or is tampered with
+    /// can't keep the vault open: the window only reports activity (`engine_touch`). A running
+    /// hunt keeps the vault open, since every find has to go into it.
+    pub fn watch_idle(&self, app: AppHandle) {
+        let touched = self.touched.clone();
+        std::thread::spawn(move || {
+            let mut was_open = false;
+            loop {
+                std::thread::sleep(Duration::from_secs(5));
+                let engine = app.state::<Engine>();
+                let open = app.state::<SharedVault>().lock().unwrap().status() == "open";
+                // Opening the vault counts as activity, and so does a hunt.
+                if (open && !was_open) || engine.hunting() {
+                    engine.touch();
+                }
+                was_open = open;
+                let idle = touched.lock().unwrap().elapsed();
+                if lock_due(open, idle) {
+                    lock_all(&engine, &app.state::<SharedVault>(), &app.state::<SharedBackup>());
+                    was_open = false;
+                    let _ = app.emit("vault-locked", ());
+                }
+            }
+        });
     }
 
     /// Sets up the graphics card in the background, so the window opens right away.
@@ -583,9 +633,13 @@ pub fn vault_accept(vault: State<SharedVault>) -> Result<(), String> {
 /// Locking the vault also drops the backup session, which holds opened keys of its own.
 #[tauri::command(async)]
 pub fn vault_lock(engine: State<Engine>, vault: State<SharedVault>, backup: State<crate::backup::SharedBackup>) {
-    engine.stop();
-    vault.lock().unwrap().lock();
-    backup.lock().unwrap().forget();
+    lock_all(&engine, &vault, &backup);
+}
+
+/// The window saw a click, a key press or a scroll: the idle clock starts again.
+#[tauri::command]
+pub fn engine_touch(engine: State<Engine>) {
+    engine.touch();
 }
 
 /// Checks the vault password without changing anything (the first step of "delete everything").
@@ -687,5 +741,17 @@ mod tests {
         let (pat, words) = plan("te", "", true, " ").unwrap();
         let e = estimate(&pat, &words, 0.0);
         assert!(e.mean > 0.0 && e.words == 0 && e.list_mean == 0.0);
+    }
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+
+    #[test]
+    fn the_vault_locks_only_when_open_and_idle_long_enough() {
+        assert!(!lock_due(true, IDLE - Duration::from_secs(1)));
+        assert!(lock_due(true, IDLE));
+        assert!(!lock_due(false, IDLE * 4));
     }
 }

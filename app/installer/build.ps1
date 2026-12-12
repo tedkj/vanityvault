@@ -5,14 +5,27 @@
 # -Sign signs the exe, the uninstaller and the installer with the Certum certificate (sign.ps1;
 # SimplySign Desktop connected). Off by default: without it nothing is signed. Every signature
 # counts against Certum's monthly cap, so sign releases only, never dev builds.
+#
+# A release is not built that way. GitHub builds every part and attests it, and each part is signed
+# afterwards (.github\workflows\build.yml):
+#   installer\build.ps1 -SkipCargo -UninstallerOut <file>
+#       GitHub's first build: keeps the uninstaller as built (the installer around it is dropped)
+#   installer\build.ps1 -SkipCargo -SignedUninstaller <file> -Out <file>
+#       GitHub's second build: the installer, unsigned, around the signed exe and the signed uninstaller
 # Windows PowerShell 5.1 or PowerShell 7.
 param(
     [switch]$SkipCargo,
     [switch]$Sign,
-    [string]$SignConfig = "$env:USERPROFILE\.vibeware\sign.json"
+    [string]$SignConfig = "$env:USERPROFILE\.vibeware\sign.json",
+    [string]$UninstallerOut = "",
+    [string]$SignedUninstaller = "",
+    [string]$Out = ""
 )
 $ErrorActionPreference = "Stop"
 if ($Sign -and -not (Test-Path -LiteralPath $SignConfig -PathType Leaf)) { throw "-Sign: no signing config at $SignConfig" }
+if ($Sign -and ($UninstallerOut -or $SignedUninstaller)) { throw "-Sign is the all-local build; GitHub's builds sign nothing" }
+if ($UninstallerOut -and $SignedUninstaller) { throw "-UninstallerOut and -SignedUninstaller are two different builds" }
+if ($SignedUninstaller -and -not (Test-Path -LiteralPath $SignedUninstaller -PathType Leaf)) { throw "no signed uninstaller at $SignedUninstaller" }
 $powershell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 $app = (Resolve-Path "$PSScriptRoot\..").Path
 $tauri = "$app\src-tauri"
@@ -98,7 +111,7 @@ if ($Sign) {
     if ($LASTEXITCODE -ne 0) { throw "signing the exe failed" }
 }
 
-$out = "$bundle\VanityVault_${version}_x64-setup.exe"
+$out = if ($Out) { $Out } else { "$bundle\VanityVault_${version}_x64-setup.exe" }
 # With -Sign, app.nsi's !uninstfinalize signs the uninstaller (and keeps a copy here) and its
 # !finalize the installer, each through sign.ps1; without it makensis gets no SIGN define.
 $uninst = "$bundle\uninstall.exe"
@@ -107,6 +120,12 @@ if ($Sign) {
     if (Test-Path -LiteralPath $uninst) { Remove-Item -LiteralPath $uninst }
     $signDefines = @("/DSIGN=$SignConfig", "/DSIGNED_UNINSTALLER=$uninst")
 }
+# GitHub's builds: keep the uninstaller as built, or pack the signed one (app.nsi, swap.ps1).
+if ($UninstallerOut) {
+    if (Test-Path -LiteralPath $UninstallerOut) { Remove-Item -LiteralPath $UninstallerOut }
+    $signDefines = @("/DUNINST_OUT=$UninstallerOut")
+}
+if ($SignedUninstaller) { $signDefines = @("/DUNINST_IN=$SignedUninstaller") }
 try {
     Push-Location $PSScriptRoot
     try {
@@ -134,6 +153,14 @@ try {
     throw
 }
 
+# GitHub's first build is only after the uninstaller: its installer holds unsigned parts and is dropped.
+if ($UninstallerOut) {
+    Remove-Item -LiteralPath $out
+    if (-not (Test-Path -LiteralPath $UninstallerOut -PathType Leaf)) { throw "makensis left no uninstaller at $UninstallerOut" }
+    "{0}  {1:N0} bytes" -f $UninstallerOut, (Get-Item $UninstallerOut).Length
+    "sha256  $((Get-FileHash -LiteralPath $UninstallerOut -Algorithm SHA256).Hash.ToLowerInvariant())"
+    return
+}
 $hash = (Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash.ToLowerInvariant()
 "$hash  $(Split-Path $out -Leaf)" | Set-Content -LiteralPath "$bundle\SHA256SUMS.txt" -Encoding ascii
 "{0}  {1:N0} bytes" -f $out, (Get-Item $out).Length
