@@ -26,8 +26,8 @@ To double-check your download, run this in PowerShell. The hash should match the
 page, and the signature should say `Valid`:
 
 ```powershell
-Get-FileHash .\VanityVault_0.3.5_x64-setup.exe
-Get-AuthenticodeSignature .\VanityVault_0.3.5_x64-setup.exe | Format-List
+Get-FileHash .\VanityVault_0.3.6_x64-setup.exe
+Get-AuthenticodeSignature .\VanityVault_0.3.6_x64-setup.exe | Format-List
 ```
 
 ## How your keys stay safe
@@ -103,8 +103,8 @@ carries that exe as `VanityVault_<version>_unsigned.exe`. With the
 [GitHub CLI](https://cli.github.com):
 
 ```sh
-gh attestation verify VanityVault_0.3.5_unsigned.exe --repo tedkj/vanityvault \
-  --signer-workflow tedkj/vanityvault/.github/workflows/build.yml --source-ref refs/tags/v0.3.5
+gh attestation verify VanityVault_0.3.6_unsigned.exe --repo tedkj/vanityvault \
+  --signer-workflow tedkj/vanityvault/.github/workflows/build.yml --source-ref refs/tags/v0.3.6
 ```
 
 The installer holds the same exe with a code signature added, and nothing else changed. Windows can
@@ -112,7 +112,7 @@ show that: the hash below leaves the signature out, so it is the same for the un
 the `VanityVault.exe` you installed.
 
 ```powershell
-(Get-AppLockerFileInformation .\VanityVault_0.3.5_unsigned.exe).Hash
+(Get-AppLockerFileInformation .\VanityVault_0.3.6_unsigned.exe).Hash
 (Get-AppLockerFileInformation "$env:LOCALAPPDATA\Programs\VanityVault\VanityVault.exe").Hash
 ```
 
