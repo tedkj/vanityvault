@@ -1,0 +1,1228 @@
+//! The optional online backup.
+//!
+//! Everything is locked on this PC before it is sent, so the server stores boxes it cannot open:
+//! - password -> Argon2id (salt kept by the server) -> master key -> HKDF-SHA256 -> two keys:
+//!   `auth`, which is sent to prove who is signing in and decrypts nothing, and `kek`, which
+//!   never leaves this PC;
+//! - a random 32-byte vault key per account, stored on the server wrapped with `kek`, and a
+//!   second time wrapped with a key made from the printed recovery key;
+//! - each key is XChaCha20-Poly1305 under the vault key. The AAD names the account and the entry,
+//!   so the server can't move a box to another entry or another account unnoticed;
+//! - an entry's id is derived from the vault key and the address, so backing a key up twice
+//!   overwrites the same box, and the id tells the server nothing.
+//!
+//! The server is not trusted: every box it returns is opened, checked against its id, and the
+//! secret is checked against its address before it is shown or restored. Password settings from
+//! the server are refused when they are weaker than `MIN_KDF`.
+//!
+//! This is the only part of the app that uses the network, and only after the user says OK (the
+//! two requests that carry nothing but the session pass, listing and signing out, don't ask, and
+//! the user can tick "stop showing these" until the vault locks): every
+//! request is shown in full in the app first (`Asking`), and nothing is sent until it is approved.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
+
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use serde::Serialize;
+use serde_json::{json, Value};
+use tauri::{AppHandle, Emitter, State};
+use zeroize::Zeroizing;
+
+use crate::engine::SharedVault;
+use crate::vault::{self, derive, hex, random, seal, unseal, Entry, EntryView, Kdf, Sealed, Secret};
+use crate::Held;
+
+/// Where the backup lives.
+const API: &str = "https://api.vanityvault.no";
+const USER_AGENT: &str = concat!("VanityVault/", env!("CARGO_PKG_VERSION"));
+const PER_CALL: usize = 200;
+const MAX_PAGES: usize = 40;
+const BAD_ANSWER: &str = "The VanityCloud server sent an answer this app could not read.";
+
+/// The weakest password settings the app accepts from a server. Every account so far was made
+/// with these (they are today's `DEFAULT_KDF`), so a server that answers with less is making the
+/// password cheaper to guess, and is refused. Written out and not tied to `DEFAULT_KDF` on
+/// purpose: if the default is ever raised, this floor stays where the oldest accounts are, or
+/// they could no longer sign in.
+#[cfg(not(test))]
+const MIN_KDF: Kdf = Kdf { m_kib: 262_144, t: 3, p: 1 };
+#[cfg(test)]
+const MIN_KDF: Kdf = Kdf { m_kib: 8, t: 1, p: 1 };
+
+pub struct WireError {
+    pub status: u16,
+    pub message: String,
+}
+
+/// How a request reaches the server, so the transport can be swapped out.
+pub trait Wire: Send {
+    fn call(&self, path: &str, token: Option<&str>, body: Value) -> Result<Value, WireError>;
+    /// The calls that follow are batch `part` of `parts` of one big job (0 of 0: not a batch).
+    fn batch(&self, _part: usize, _parts: usize) {}
+}
+
+pub struct Http {
+    base: String,
+    agent: ureq::Agent,
+}
+
+impl Http {
+    /// In a debug build, `VANITYVAULT_API` can point the app at another server, for development:
+    /// an https address, or plain http on this PC only. A release build always talks to `API`:
+    /// nothing in a user's environment can send the backup somewhere else.
+    pub fn from_env() -> Self {
+        #[cfg(debug_assertions)]
+        {
+            let local = |u: &str| u.starts_with("http://127.0.0.1:") || u.starts_with("http://localhost:");
+            if let Some(base) = std::env::var("VANITYVAULT_API").ok().filter(|u| u.starts_with("https://") || local(u)) {
+                return Self::new(&base);
+            }
+        }
+        Self::new(API)
+    }
+
+    pub fn new(base: &str) -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(30))
+            .redirects(0)
+            .user_agent(USER_AGENT)
+            .build();
+        Self { base: base.trim_end_matches('/').to_string(), agent }
+    }
+
+    /// Sends `raw`, a JSON text, exactly as it is.
+    fn send(&self, path: &str, token: Option<&str>, raw: &str) -> Result<Value, WireError> {
+        let mut req = self.agent.post(&format!("{}/v1/{path}", self.base)).set("Content-Type", "application/json");
+        if let Some(t) = token {
+            req = req.set("Authorization", &format!("Bearer {t}"));
+        }
+        // An answer is read up to a fixed size: a full account's list is well under a megabyte,
+        // and a server gone wrong must not be able to fill the PC's memory.
+        fn read(resp: ureq::Response) -> Option<Value> {
+            use std::io::Read;
+            let mut body = Vec::new();
+            resp.into_reader().take(16 * 1024 * 1024 + 1).read_to_end(&mut body).ok()?;
+            (body.len() <= 16 * 1024 * 1024).then(|| serde_json::from_slice(&body).ok()).flatten()
+        }
+        match req.send_string(raw) {
+            Ok(resp) => read(resp).ok_or_else(|| WireError { status: 0, message: BAD_ANSWER.into() }),
+            Err(ureq::Error::Status(status, resp)) => {
+                let said = read(resp).and_then(|v| v["error"].as_str().map(|s| s.chars().take(200).collect::<String>()));
+                Err(WireError { status, message: said.unwrap_or_else(|| format!("The VanityCloud server answered with error {status}.")) })
+            }
+            Err(_) => Err(WireError { status: 0, message: "Could not reach the VanityCloud server. Check your internet connection.".into() }),
+        }
+    }
+}
+
+impl Wire for Http {
+    fn call(&self, path: &str, token: Option<&str>, body: Value) -> Result<Value, WireError> {
+        self.send(path, token, &body.to_string())
+    }
+}
+
+const CANCELLED: &str = "Cancelled. Nothing was sent.";
+
+/// The answers to pending `net-ask` questions, and the "don't ask again until the vault locks" tick.
+#[derive(Default)]
+pub struct Ask {
+    pending: Mutex<HashMap<u64, mpsc::Sender<bool>>>,
+    next: AtomicU64,
+    trusted: AtomicBool,
+    /// True while the vault is open. While it is not (from the start of the app, and from every
+    /// lock), no question is asked and nothing is sent, ticked "stop showing these" or not.
+    open: AtomicBool,
+}
+pub type SharedAsk = Arc<Ask>;
+
+impl Ask {
+    /// The vault is locking: every waiting question is answered "don't send", and until
+    /// `reopen` no new one is asked. Nothing may keep waiting on a Send window, least of all the
+    /// lock itself, and a big upload must not carry on asking from under the lock screen.
+    pub fn close(&self) {
+        let mut pending = self.pending.held();
+        self.open.store(false, Ordering::SeqCst);
+        // "Stop showing these" was said for one open vault, not for whoever opens the next.
+        self.trusted.store(false, Ordering::SeqCst);
+        for (_, answer) in pending.drain() {
+            let _ = answer.send(false);
+        }
+    }
+
+    /// The vault is open again.
+    pub fn reopen(&self) {
+        // Under the same lock as `close`, so the two can't cross.
+        let _pending = self.pending.held();
+        self.open.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A wire that asks first, for full transparency. Each request is turned into its JSON text once;
+/// that text goes to the window as a `net-ask` event and waits for `net_answer`. Only OK sends it,
+/// and what is sent is that same text, byte for byte. No answer within ten minutes counts as Cancel.
+pub struct Asking {
+    inner: Http,
+    ask: SharedAsk,
+    app: AppHandle,
+    /// Which batch of a big job is being asked about, shown as "batch 3 of 7".
+    batch: Mutex<(usize, usize)>,
+}
+
+impl Asking {
+    pub fn new(inner: Http, ask: SharedAsk, app: AppHandle) -> Self {
+        Self { inner, ask, app, batch: Mutex::new((0, 0)) }
+    }
+
+    fn approved(&self, path: &str, token: Option<&str>, raw: &str) -> bool {
+        // Fetching the locked boxes (`{"after":""}`) and signing out (`{}`) carry no data, only the
+        // session pass, so they don't ask. The app's texts say so.
+        // A shared card speed ("speed") always asks, whatever was ticked for the backup.
+        // First of all: nothing goes out while the vault is locked, whatever was ticked.
+        if !self.ask.open.load(Ordering::SeqCst) {
+            return false;
+        }
+        if path == "entries/list" || path == "logout" || (path != "speed" && self.ask.trusted.load(Ordering::SeqCst)) {
+            return true;
+        }
+        let id = self.ask.next.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = mpsc::channel();
+        {
+            // Checked under the same lock `close` takes, so a question can't slip in behind it.
+            let mut pending = self.ask.pending.held();
+            if !self.ask.open.load(Ordering::SeqCst) {
+                return false;
+            }
+            pending.insert(id, tx);
+        }
+        let (part, parts) = *self.batch.held();
+        let shown = json!({
+            "part": part,
+            "parts": parts,
+            "id": id,
+            "path": path,
+            "url": format!("{}/v1/{path}", self.inner.base),
+            "userAgent": USER_AGENT,
+            // The session pass itself is not shown: it is a random number the server gave out at sign-in.
+            "signedIn": token.is_some(),
+            "raw": raw,
+        });
+        let ok = self.app.emit("net-ask", shown).is_ok() && rx.recv_timeout(Duration::from_secs(600)).unwrap_or(false);
+        self.ask.pending.held().remove(&id);
+        ok
+    }
+}
+
+impl Wire for Asking {
+    fn call(&self, path: &str, token: Option<&str>, body: Value) -> Result<Value, WireError> {
+        let raw = body.to_string();
+        if !self.approved(path, token, &raw) {
+            return Err(WireError { status: 0, message: CANCELLED.into() });
+        }
+        self.inner.send(path, token, &raw)
+    }
+
+    fn batch(&self, part: usize, parts: usize) {
+        *self.batch.held() = (part, parts);
+    }
+}
+
+/// The answer to a `net-ask`. `trust`: don't ask again until the vault locks.
+#[tauri::command]
+pub fn net_answer(ask: State<SharedAsk>, id: u64, ok: bool, trust: bool) {
+    // Only an answer to a request that is still waiting counts: a late or repeated answer
+    // changes nothing, "stop showing these" included.
+    if let Some(tx) = ask.pending.held().remove(&id) {
+        if ok && trust {
+            ask.trusted.store(true, Ordering::SeqCst);
+        }
+        let _ = tx.send(ok);
+    }
+}
+
+struct Session {
+    username: String,
+    account_id: String,
+    token: Zeroizing<String>,
+    key: Secret,
+    /// The backup's keys as last listed, opened and checked.
+    remote: Vec<Entry>,
+}
+
+pub struct Backup {
+    wire: Box<dyn Wire>,
+    session: Option<Session>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Listing {
+    entries: Vec<EntryView>,
+    /// Boxes the server returned that this account's key does not open, or that failed a check.
+    unreadable: usize,
+}
+
+fn aad(account_id: &str, role: &str) -> String {
+    format!("vanityvault-backup/v1/{account_id}/{role}")
+}
+
+fn entry_id(key: &Secret, address: &str) -> String {
+    hex(&derive(&key[..], &format!("vanityvault-backup/v1/entry-id/{address}"))[..8])
+}
+
+/// (`auth`, `kek`) from a password.
+fn password_keys(password: &str, salt: &[u8], kdf: Kdf) -> Result<(Secret, Secret), String> {
+    let master = vault::stretch(password, salt, kdf)?;
+    Ok((derive(&master[..], "vanityvault-backup/v1/auth"), derive(&master[..], "vanityvault-backup/v1/kek")))
+}
+
+/// The same pair from the recovery key, which is random and long, so it needs no slow step.
+fn recovery_keys(recovery: &[u8]) -> (Secret, Secret) {
+    (derive(recovery, "vanityvault-backup/v1/recovery-auth"), derive(recovery, "vanityvault-backup/v1/recovery-kek"))
+}
+
+fn kdf_json(k: Kdf) -> Value {
+    json!({ "m_kib": k.m_kib, "t": k.t, "p": k.p })
+}
+
+fn sealed_json(s: &Sealed) -> Value {
+    json!({ "nonce": s.nonce, "ct": s.ct })
+}
+
+fn sealed_from(v: &Value) -> Option<Sealed> {
+    Some(Sealed { nonce: v["nonce"].as_str()?.to_string(), ct: v["ct"].as_str()?.to_string() })
+}
+
+fn clean_username(username: &str) -> Result<String, String> {
+    let u = username.trim().to_ascii_lowercase();
+    // A made-up name, never an email address: the backup has no business knowing who anyone is.
+    if u.contains('@') {
+        return Err("Make up a username instead of using your email address. We don't want to know it.".into());
+    }
+    let ok = (6..=32).contains(&u.len())
+        && u.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"._-".contains(&c))
+        && u.as_bytes()[0].is_ascii_alphanumeric();
+    ok.then_some(u).ok_or_else(|| "Usernames have 6 to 32 letters, digits, dots, dashes or underscores.".into())
+}
+
+/// The username is public, so a password made from it is an easy guess.
+fn strong(password: &str, username: &str) -> Result<(), String> {
+    vault::strength_beside(password, &[username]).ok.then_some(()).ok_or_else(|| "That password is too easy to guess. Use a longer phrase.".into())
+}
+
+impl Backup {
+    pub fn new(wire: Box<dyn Wire>) -> Self {
+        Self { wire, session: None }
+    }
+
+    /// A card's measured speed, when the user chose to share it (see engine.rs). No account is
+    /// involved. It travels the same wire as everything else, so the Send window shows it first.
+    pub fn share(&self, body: Value) -> Result<(), String> {
+        self.wire.call("speed", None, body).map(|_| ()).map_err(|e| e.message)
+    }
+
+    pub fn username(&self) -> Option<&str> {
+        self.session.as_ref().map(|s| s.username.as_str())
+    }
+
+    /// Forgets the session and every opened key, without telling the server.
+    pub fn forget(&mut self) {
+        self.session = None;
+    }
+
+    /// A mark of the signed-in account's key: the same for every sign-in to one account, whatever
+    /// its password, and different for any other account. It says nothing about the key itself.
+    pub fn mark(&self) -> Option<String> {
+        self.session.as_ref().map(|s| hex(&derive(&s.key[..], "vanityvault-backup/v1/mark")[..16]))
+    }
+
+    fn open_call(&self, path: &str, body: Value) -> Result<Value, String> {
+        self.wire.call(path, None, body).map_err(|e| e.message)
+    }
+
+    /// A call as the signed-in user. If the server no longer knows the session, the app signs out.
+    fn call(&mut self, path: &str, body: Value) -> Result<Value, String> {
+        let s = self.session.as_ref().ok_or("Sign in to your backup first.")?;
+        self.wire.call(path, Some(&s.token), body).map_err(|e| {
+            if e.status == 401 {
+                self.session = None;
+            }
+            e.message
+        })
+    }
+
+    /// Sends one call per batch, telling the wire which batch each is, so the Send window can say
+    /// "batch 3 of 7". Stops at the first that fails; the batches before it are stored.
+    fn batched(&mut self, path: &str, calls: Vec<Value>) -> Result<(), String> {
+        let parts = calls.len();
+        let mut done = Ok(());
+        for (i, body) in calls.into_iter().enumerate() {
+            self.wire.batch(if parts > 1 { i + 1 } else { 0 }, if parts > 1 { parts } else { 0 });
+            done = self.call(path, body).map(|_| ());
+            if done.is_err() {
+                break;
+            }
+        }
+        self.wire.batch(0, 0);
+        done
+    }
+
+    fn start(&mut self, username: String, account_id: String, key: Secret, answer: &Value) -> Result<(), String> {
+        let token = Zeroizing::new(answer["token"].as_str().ok_or(BAD_ANSWER)?.to_string());
+        self.session = Some(Session { username, account_id, token, key, remote: Vec::new() });
+        Ok(())
+    }
+
+    /// The salt and password settings for a username. The server answers for unknown names too.
+    fn prelogin(&self, username: &str) -> Result<(Vec<u8>, Kdf), String> {
+        let r = self.open_call("prelogin", json!({ "username": username }))?;
+        let salt = r["salt"].as_str().and_then(|s| B64.decode(s).ok()).filter(|s| s.len() == 16).ok_or(BAD_ANSWER)?;
+        let num = |name: &str| r["kdf"][name].as_u64().and_then(|n| u32::try_from(n).ok());
+        let kdf = Kdf { m_kib: num("m_kib").ok_or(BAD_ANSWER)?, t: num("t").ok_or(BAD_ANSWER)?, p: num("p").ok_or(BAD_ANSWER)? };
+        let fine = (MIN_KDF.m_kib..=1_048_576).contains(&kdf.m_kib) && (MIN_KDF.t..=10).contains(&kdf.t) && (MIN_KDF.p..=4).contains(&kdf.p);
+        fine.then_some((salt, kdf)).ok_or_else(|| "The VanityCloud server asked for password settings this app does not accept.".into())
+    }
+
+    /// Makes an account and returns its recovery key, which is shown once and never stored.
+    pub fn register(&mut self, username: &str, password: &str, kdf: Kdf) -> Result<String, String> {
+        let username = clean_username(username)?;
+        strong(password, &username)?;
+        let account_id = hex(&random::<16>());
+        let salt = random::<16>();
+        let (auth, kek) = password_keys(password, &salt, kdf)?;
+        let key: Secret = Zeroizing::new(random::<32>());
+        let recovery = Zeroizing::new(random::<{ vault::RECOVERY_BYTES }>());
+        let (recovery_auth, recovery_kek) = recovery_keys(&recovery[..]);
+        let body = json!({
+            "account_id": account_id,
+            "username": username,
+            "salt": B64.encode(salt),
+            "kdf": kdf_json(kdf),
+            "auth_key": B64.encode(&auth[..]),
+            "wrapped_key": sealed_json(&seal(&kek, &aad(&account_id, "key/password"), &key[..])),
+            "recovery_auth": B64.encode(&recovery_auth[..]),
+            "wrapped_key_recovery": sealed_json(&seal(&recovery_kek, &aad(&account_id, "key/recovery"), &key[..])),
+        });
+        let r = self.open_call("register", body)?;
+        self.start(username, account_id, key, &r)?;
+        Ok(vault::recovery_text(&recovery))
+    }
+
+    pub fn login(&mut self, username: &str, password: &str) -> Result<(), String> {
+        let username = clean_username(username)?;
+        let (salt, kdf) = self.prelogin(&username)?;
+        let (auth, kek) = password_keys(password, &salt, kdf)?;
+        let r = self.open_call("login", json!({ "username": username, "auth_key": B64.encode(&auth[..]) }))?;
+        let account_id = r["account_id"].as_str().ok_or(BAD_ANSWER)?.to_string();
+        let key = sealed_from(&r["wrapped_key"])
+            .and_then(|w| unseal(&kek, &aad(&account_id, "key/password"), &w))
+            .and_then(|k| vault::to_secret(&k))
+            .ok_or("The VanityCloud server sent a key that this password does not open.")?;
+        self.start(username, account_id, key, &r)
+    }
+
+    /// Signs in with the recovery key and sets a new password. The recovery key stays valid.
+    pub fn recover(&mut self, username: &str, recovery_key: &str, new_password: &str, kdf: Kdf) -> Result<(), String> {
+        let username = clean_username(username)?;
+        let recovery = vault::recovery_bytes(recovery_key).ok_or("That is not a valid recovery key. It has 32 letters and digits.")?;
+        strong(new_password, &username)?;
+        let (recovery_auth, recovery_kek) = recovery_keys(&recovery[..]);
+        let proof = B64.encode(&recovery_auth[..]);
+        let r = self.open_call("recover/start", json!({ "username": username, "recovery_auth": proof }))?;
+        let account_id = r["account_id"].as_str().ok_or(BAD_ANSWER)?.to_string();
+        let key = sealed_from(&r["wrapped_key_recovery"])
+            .and_then(|w| unseal(&recovery_kek, &aad(&account_id, "key/recovery"), &w))
+            .and_then(|k| vault::to_secret(&k))
+            .ok_or("The VanityCloud server sent a key that this recovery key does not open.")?;
+        let salt = random::<16>();
+        let (auth, kek) = password_keys(new_password, &salt, kdf)?;
+        let body = json!({
+            "username": username,
+            "recovery_auth": proof,
+            "salt": B64.encode(salt),
+            "kdf": kdf_json(kdf),
+            "auth_key": B64.encode(&auth[..]),
+            "wrapped_key": sealed_json(&seal(&kek, &aad(&account_id, "key/password"), &key[..])),
+        });
+        let r = self.open_call("recover/finish", body)?;
+        self.start(username, account_id, key, &r)
+    }
+
+    pub fn logout(&mut self) {
+        let _ = self.call("logout", json!({}));
+        self.session = None;
+    }
+
+    /// The sign-in proof for the current password, to confirm a change that can't be undone.
+    fn prove(&self, password: &str) -> Result<String, String> {
+        let username = self.username().ok_or("Sign in to your backup first.")?.to_string();
+        let (salt, kdf) = self.prelogin(&username)?;
+        Ok(B64.encode(&password_keys(password, &salt, kdf)?.0[..]))
+    }
+
+    pub fn change_password(&mut self, current: &str, new_password: &str, kdf: Kdf) -> Result<(), String> {
+        strong(new_password, self.username().unwrap_or_default())?;
+        let proof = self.prove(current)?;
+        let s = self.session.as_ref().ok_or("Sign in to your backup first.")?;
+        let salt = random::<16>();
+        let (auth, kek) = password_keys(new_password, &salt, kdf)?;
+        let body = json!({
+            "auth_key": proof,
+            "salt": B64.encode(salt),
+            "kdf": kdf_json(kdf),
+            "new_auth_key": B64.encode(&auth[..]),
+            "wrapped_key": sealed_json(&seal(&kek, &aad(&s.account_id, "key/password"), &s.key[..])),
+        });
+        let r = self.call("password", body)?;
+        let token = Zeroizing::new(r["token"].as_str().ok_or(BAD_ANSWER)?.to_string());
+        if let Some(s) = self.session.as_mut() {
+            s.token = token;
+        }
+        Ok(())
+    }
+
+    /// Deletes the account and everything in it from the server.
+    pub fn delete_account(&mut self, password: &str) -> Result<(), String> {
+        let proof = self.prove(password)?;
+        self.call("account/delete", json!({ "auth_key": proof }))?;
+        self.session = None;
+        Ok(())
+    }
+
+    /// Fetches every box, opens it and checks it. Boxes that fail are counted, not trusted.
+    pub fn list(&mut self) -> Result<Listing, String> {
+        let (account_id, key) = self.session.as_ref().map(|s| (s.account_id.clone(), s.key.clone())).ok_or("Sign in to your backup first.")?;
+        let (mut found, mut seen, mut unreadable) = (Vec::new(), HashSet::new(), 0);
+        let mut after = String::new();
+        for _ in 0..MAX_PAGES {
+            let r = self.call("entries/list", json!({ "after": after }))?;
+            let page = r["entries"].as_array().ok_or(BAD_ANSWER)?;
+            for e in page {
+                let id = e["id"].as_str().ok_or(BAD_ANSWER)?;
+                // The pages must move forward, or a server could keep the app asking forever.
+                if id <= after.as_str() {
+                    return Err(BAD_ANSWER.into());
+                }
+                after = id.to_string();
+                let entry = sealed_from(e)
+                    .and_then(|s| unseal(&key, &aad(&account_id, &format!("entry/{id}")), &s))
+                    .and_then(|plain| Entry::from_plain(&plain))
+                    .filter(|entry| entry.is_consistent() && entry_id(&key, &entry.view.address) == id);
+                match entry {
+                    Some(entry) if seen.insert(entry.view.address.clone()) => found.push(entry),
+                    _ => unreadable += 1,
+                }
+            }
+            if page.is_empty() || r["more"].as_bool() != Some(true) {
+                break;
+            }
+        }
+        found.sort_by(|a, b| b.view.at.cmp(&a.view.at));
+        let entries = found.iter().map(|e| e.view.clone()).collect();
+        if let Some(s) = self.session.as_mut() {
+            s.remote = found;
+        }
+        Ok(Listing { entries, unreadable })
+    }
+
+    /// Locks these keys and stores them. A key that is already there is overwritten in place.
+    pub fn upload(&mut self, entries: Vec<Entry>) -> Result<usize, String> {
+        let (account_id, key) = self.session.as_ref().map(|s| (s.account_id.clone(), s.key.clone())).ok_or("Sign in to your backup first.")?;
+        let calls: Vec<Value> = entries
+            .chunks(PER_CALL)
+            .map(|chunk| {
+                let boxes: Vec<Value> = chunk
+                    .iter()
+                    .map(|e| {
+                        let id = entry_id(&key, &e.view.address);
+                        let s = seal(&key, &aad(&account_id, &format!("entry/{id}")), &e.plain());
+                        json!({ "id": id, "nonce": s.nonce, "ct": s.ct })
+                    })
+                    .collect();
+                json!({ "entries": boxes })
+            })
+            .collect();
+        self.batched("entries/put", calls)?;
+        let n = entries.len();
+        if let Some(s) = self.session.as_mut() {
+            for e in entries {
+                if !s.remote.iter().any(|r| r.view.address == e.view.address) {
+                    s.remote.push(e);
+                }
+            }
+        }
+        Ok(n)
+    }
+
+    /// The addresses in the backup as last listed or uploaded.
+    fn backed_up(&self) -> Result<HashSet<String>, String> {
+        let s = self.session.as_ref().ok_or("Sign in to your backup first.")?;
+        Ok(s.remote.iter().map(|e| e.view.address.clone()).collect())
+    }
+
+    /// How many of these keys the backup does not hold, by a listing fetched now.
+    pub fn missing(&mut self, addresses: &[String]) -> Result<usize, String> {
+        self.list()?;
+        let have = self.backed_up()?;
+        Ok(addresses.iter().filter(|a| !have.contains(*a)).count())
+    }
+
+    /// Copies of keys from the last listing, to put into the local vault.
+    pub fn copies(&self, addresses: &[String]) -> Result<Vec<Entry>, String> {
+        let s = self.session.as_ref().ok_or("Sign in to your backup first.")?;
+        addresses
+            .iter()
+            .map(|a| s.remote.iter().find(|e| &e.view.address == a).map(Entry::copy).ok_or_else(|| "That key is not in the backup.".to_string()))
+            .collect()
+    }
+
+    /// Removes keys from the backup. The local vault is not touched.
+    pub fn remove(&mut self, addresses: &[String]) -> Result<usize, String> {
+        let key = self.session.as_ref().map(|s| s.key.clone()).ok_or("Sign in to your backup first.")?;
+        let calls = addresses.chunks(PER_CALL).map(|chunk| json!({ "ids": chunk.iter().map(|a| entry_id(&key, a)).collect::<Vec<_>>() })).collect();
+        self.batched("entries/delete", calls)?;
+        if let Some(s) = self.session.as_mut() {
+            s.remote.retain(|e| !addresses.contains(&e.view.address));
+        }
+        Ok(addresses.len())
+    }
+}
+
+// --- the commands the UI can call. Each one that can take a while stays off the UI thread.
+
+pub type SharedBackup = Mutex<Backup>;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {
+    signed_in: bool,
+    username: String,
+    /// The VanityCloud account this vault remembers ('' for none), signed in or not.
+    remembered: String,
+    /// False for an account remembered before 0.4.0, by name only: its next sign-in takes the
+    /// vault password once (`same_account`).
+    marked: bool,
+}
+
+// Off the UI thread: the backup can be busy for a while (a Send window, a slow network).
+#[tauri::command(async)]
+pub fn backup_status(backup: State<SharedBackup>, vault: State<SharedVault>) -> Status {
+    let (remembered, marked) = {
+        let v = vault.held();
+        (v.cloud_account().unwrap_or_default(), v.cloud_mark().is_some())
+    };
+    let b = backup.held();
+    Status { signed_in: b.username().is_some(), username: b.username().unwrap_or_default().to_string(), remembered, marked }
+}
+
+/// After a sign-in or a new account: the vault remembers whose account it is, by name and by the
+/// mark of its key. A failed write doesn't undo the sign-in; the vault just doesn't remember this
+/// time.
+fn remember(backup: &State<SharedBackup>, vault: &State<SharedVault>) {
+    let account = {
+        let b = backup.held();
+        b.username().map(str::to_string).zip(b.mark())
+    };
+    if let Some((name, mark)) = account {
+        let _ = vault.held().set_cloud_account(Some((&name, &mark)));
+    }
+}
+
+/// The account just signed in to must be the one the vault remembers, not another one made later
+/// under the same name. A name is free again once its account is deleted or has expired, so
+/// without this someone at an open vault could make an account of their own under the remembered
+/// name, sign in to it without the vault password (`owner`) and back every key up to it.
+///
+/// The vault password was already checked by `owner` when the name was not the remembered one,
+/// so this only has to look at the remembered name. A vault that remembered its account before
+/// 0.4.0 knows it by name only: nothing tells its account from a later one, so that one sign-in
+/// takes the vault password, and the mark is remembered from then on.
+fn same_account(backup: &State<SharedBackup>, vault: &State<SharedVault>, vault_password: &str) -> Result<(), String> {
+    let (known, mark) = {
+        let v = vault.held();
+        (v.cloud_account(), v.cloud_mark())
+    };
+    let mut b = backup.held();
+    let signed_in = b.username().map(str::to_string).zip(b.mark());
+    let ask = unproven(signed_in.as_ref().map(|(name, now)| (name.as_str(), now.as_str())), known.as_deref(), mark.as_deref());
+    if ask && vault.held().check(vault_password).is_err() {
+        b.forget();
+        return Err(match mark {
+            Some(_) => "That is not the VanityCloud account this vault backs up to: an account with the same name was made later. If the old account is gone, make the vault forget it under Backup first (that takes your vault password).",
+            None => "Type your vault password too, this once: this vault remembered its VanityCloud account before the app could tell it from another account of the same name.",
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// True when a sign-in under the remembered name has not shown itself to be the remembered
+/// account: its key's mark is another one, or the vault has no mark to compare with. A sign-in
+/// under any other name is `owner`'s business, and so is none at all.
+fn unproven(signed_in: Option<(&str, &str)>, known: Option<&str>, mark: Option<&str>) -> bool {
+    match (signed_in, known) {
+        (Some((name, now)), Some(known)) if name == known => mark != Some(now),
+        _ => false,
+    }
+}
+
+/// True when `username` is the account the vault already remembers as its own.
+fn is_known(known: Option<&str>, username: &str) -> bool {
+    known.is_some() && clean_username(username).ok().as_deref() == known
+}
+
+/// Which VanityCloud account a vault backs up to is its owner's choice, so it takes the vault
+/// password: to make an account, to sign in to another account than the one the vault remembers,
+/// and to make the vault forget its account. Without this, someone at an open vault could make an
+/// account with a password of their own and upload every key to it. Signing in to the remembered
+/// account needs no vault password: that account is the owner's, and its own password guards it.
+fn owner(vault: &State<SharedVault>, username: Option<&str>, vault_password: &str) -> Result<(), String> {
+    let vault = vault.held();
+    if username.is_some_and(|u| is_known(vault.cloud_account().as_deref(), u)) {
+        return Ok(());
+    }
+    vault.check(vault_password)
+}
+
+/// One VanityCloud account per vault: a vault that remembers one sends its user back to it
+/// (sign in, or the VanityCloud recovery key) instead of into a second account.
+#[tauri::command(async)]
+pub fn backup_register(
+    backup: State<SharedBackup>,
+    vault: State<SharedVault>,
+    username: String,
+    password: String,
+    vault_password: String,
+) -> Result<String, String> {
+    let (password, vault_password) = (Zeroizing::new(password), Zeroizing::new(vault_password));
+    let known = vault.held().cloud_account();
+    if let Some(known) = known {
+        return Err(format!("This vault already has a VanityCloud account: {known}. Sign in to it, or use its VanityCloud recovery key."));
+    }
+    owner(&vault, None, &vault_password)?;
+    let recovery = backup.held().register(&username, &password, vault::DEFAULT_KDF)?;
+    remember(&backup, &vault);
+    Ok(recovery)
+}
+
+#[tauri::command(async)]
+pub fn backup_login(
+    backup: State<SharedBackup>,
+    vault: State<SharedVault>,
+    username: String,
+    password: String,
+    vault_password: String,
+) -> Result<(), String> {
+    let (password, vault_password) = (Zeroizing::new(password), Zeroizing::new(vault_password));
+    owner(&vault, Some(&username), &vault_password)?;
+    backup.held().login(&username, &password)?;
+    same_account(&backup, &vault, &vault_password)?;
+    remember(&backup, &vault);
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub fn backup_recover(
+    backup: State<SharedBackup>,
+    vault: State<SharedVault>,
+    username: String,
+    recovery_key: String,
+    password: String,
+    vault_password: String,
+) -> Result<(), String> {
+    let (recovery_key, password, vault_password) = (Zeroizing::new(recovery_key), Zeroizing::new(password), Zeroizing::new(vault_password));
+    owner(&vault, Some(&username), &vault_password)?;
+    backup.held().recover(&username, &recovery_key, &password, vault::DEFAULT_KDF)?;
+    same_account(&backup, &vault, &vault_password)?;
+    remember(&backup, &vault);
+    Ok(())
+}
+
+/// Forgets the remembered account on this PC, for when it no longer exists (deleted elsewhere, or
+/// unused for 24 months). Nothing is sent.
+#[tauri::command(async)]
+pub fn backup_forget(vault: State<SharedVault>, vault_password: String) -> Result<(), String> {
+    let vault_password = Zeroizing::new(vault_password);
+    owner(&vault, None, &vault_password)?;
+    vault.held().set_cloud_account(None)
+}
+
+#[tauri::command(async)]
+pub fn backup_logout(backup: State<SharedBackup>) {
+    backup.held().logout();
+}
+
+#[tauri::command(async)]
+pub fn backup_list(backup: State<SharedBackup>) -> Result<Listing, String> {
+    backup.held().list()
+}
+
+/// Backs up keys from the local vault.
+#[tauri::command(async)]
+pub fn backup_upload(backup: State<SharedBackup>, vault: State<SharedVault>, addresses: Vec<String>) -> Result<usize, String> {
+    let entries = vault.held().copies(&addresses)?;
+    let sent = backup.held().upload(entries)?;
+    // Backed up by hand: no longer "this PC only".
+    let _ = vault.held().set_local_only(&addresses, false);
+    Ok(sent)
+}
+
+/// Backs up the vault's keys that the backup doesn't have yet, for "back up new finds
+/// automatically". Returns how many were sent (0 sends nothing and asks nothing).
+///
+/// Keys the user took out of VanityCloud on purpose (`Vault::local_only`) are left alone: only
+/// backing one up by hand sends it again.
+#[tauri::command(async)]
+pub fn backup_upload_new(backup: State<SharedBackup>, vault: State<SharedVault>) -> Result<usize, String> {
+    let have = backup.held().backed_up()?;
+    let missing = {
+        let vault = vault.held();
+        to_send(vault.list().into_iter().map(|e| e.address).collect(), &have, &vault.local_only())
+    };
+    if missing.is_empty() {
+        return Ok(0);
+    }
+    let entries = vault.held().copies(&missing)?;
+    backup.held().upload(entries)
+}
+
+/// Puts keys from the backup into the local vault. Returns how many were new to it.
+#[tauri::command(async)]
+pub fn backup_restore(backup: State<SharedBackup>, vault: State<SharedVault>, addresses: Vec<String>) -> Result<usize, String> {
+    let entries = backup.held().copies(&addresses)?;
+    vault.held().add_many(entries)
+}
+
+/// Removes these keys from the backup. It takes the vault password, like deleting a key from the
+/// vault: for a key that is only in the backup, this is the last copy.
+#[tauri::command(async)]
+pub fn backup_remove(backup: State<SharedBackup>, vault: State<SharedVault>, addresses: Vec<String>, password: String) -> Result<usize, String> {
+    let password = Zeroizing::new(password);
+    vault.held().check(&password)?;
+    // Those still in the vault are "this PC only" from here on, so automatic backup does not
+    // send them straight back. Marked first: a big removal goes in batches and can stop halfway
+    // ("Don't send", the network), and the batches that went must stay away too. A mark on a key
+    // that is still in the backup changes nothing.
+    vault.held().set_local_only(&addresses, true)?;
+    backup.held().remove(&addresses)
+}
+
+/// What automatic backup sends: the vault's keys that the backup lacks, minus the ones the user
+/// took out of the backup on purpose.
+fn to_send(vault: Vec<String>, have: &HashSet<String>, local_only: &HashSet<String>) -> Vec<String> {
+    vault.into_iter().filter(|a| !have.contains(a) && !local_only.contains(a)).collect()
+}
+
+#[tauri::command(async)]
+pub fn backup_password(backup: State<SharedBackup>, current: String, password: String) -> Result<(), String> {
+    let (current, password) = (Zeroizing::new(current), Zeroizing::new(password));
+    backup.held().change_password(&current, &password, vault::DEFAULT_KDF)
+}
+
+#[tauri::command(async)]
+pub fn backup_delete_account(backup: State<SharedBackup>, vault: State<SharedVault>, password: String) -> Result<(), String> {
+    let password = Zeroizing::new(password);
+    backup.held().delete_account(&password)?;
+    let _ = vault.held().set_cloud_account(None);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn automatic_backup_leaves_keys_taken_out_of_the_backup_alone() {
+        let set = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<HashSet<String>>();
+        let vault = vec!["a".to_string(), "b".to_string(), "c".to_string(), "d".to_string()];
+        // "a" is backed up already, "c" was removed from the backup on purpose.
+        assert_eq!(to_send(vault.clone(), &set(&["a"]), &set(&["c"])), ["b", "d"]);
+        assert_eq!(to_send(vault, &set(&[]), &set(&[])), ["a", "b", "c", "d"]);
+    }
+    use ed25519_dalek::SigningKey;
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::Arc;
+
+    const FAST: Kdf = Kdf { m_kib: 64, t: 1, p: 1 };
+    const PW: &str = "plum-Trombone-41-glacier-kite";
+    const PW2: &str = "walrus-Lantern-88-orbit-fig";
+
+    /// A stand-in server that lives in memory and follows the same rules as the real one.
+    #[derive(Default)]
+    struct Fake {
+        accounts: Vec<Value>,
+        entries: HashMap<String, BTreeMap<String, Value>>,
+        sessions: HashMap<String, String>,
+        tokens: u32,
+        /// When set, prelogin answers with these settings whatever the account says.
+        force_kdf: Option<Value>,
+    }
+    #[derive(Clone, Default)]
+    struct Server(Arc<Mutex<Fake>>);
+
+    impl Fake {
+        fn open(&mut self, account: &str) -> Value {
+            self.tokens += 1;
+            let token = format!("token-{}", self.tokens);
+            self.sessions.insert(token.clone(), account.to_string());
+            json!({ "token": token })
+        }
+        fn by_name(&mut self, name: &Value) -> Option<&mut Value> {
+            self.accounts.iter_mut().find(|a| a["username"] == *name)
+        }
+    }
+
+    impl Wire for Server {
+        fn call(&self, path: &str, token: Option<&str>, b: Value) -> Result<Value, WireError> {
+            let mut guard = self.0.lock().unwrap();
+            let f = &mut *guard;
+            let fail = |status, message: &str| Err(WireError { status, message: message.into() });
+            let who = token.and_then(|t| f.sessions.get(t).cloned());
+            match path {
+                "prelogin" => {
+                    let forced = f.force_kdf.clone();
+                    let (salt, kdf) = match f.by_name(&b["username"]) {
+                        Some(a) => (a["salt"].clone(), a["kdf"].clone()),
+                        None => (json!(B64.encode([9u8; 16])), kdf_json(FAST)),
+                    };
+                    return Ok(json!({ "salt": salt, "kdf": forced.unwrap_or(kdf) }));
+                }
+                "register" => {
+                    if f.by_name(&b["username"]).is_some() {
+                        return fail(409, "That username is taken.");
+                    }
+                    let id = b["account_id"].as_str().unwrap().to_string();
+                    f.accounts.push(b);
+                    return Ok(f.open(&id));
+                }
+                "login" => {
+                    let Some(a) = f.by_name(&b["username"]).filter(|a| a["auth_key"] == b["auth_key"]).map(|a| a.clone()) else {
+                        return fail(401, "Wrong username or password.");
+                    };
+                    let mut r = f.open(a["account_id"].as_str().unwrap());
+                    r["account_id"] = a["account_id"].clone();
+                    r["wrapped_key"] = a["wrapped_key"].clone();
+                    return Ok(r);
+                }
+                "recover/start" | "recover/finish" => {
+                    let Some(a) = f.by_name(&b["username"]).filter(|a| a["recovery_auth"] == b["recovery_auth"]) else {
+                        return fail(401, "That username and recovery key do not belong together.");
+                    };
+                    if path == "recover/start" {
+                        return Ok(json!({ "account_id": a["account_id"], "wrapped_key_recovery": a["wrapped_key_recovery"] }));
+                    }
+                    for k in ["salt", "kdf", "auth_key", "wrapped_key"] {
+                        a[k] = b[k].clone();
+                    }
+                    let id = a["account_id"].as_str().unwrap().to_string();
+                    f.sessions.retain(|_, v| *v != id);
+                    return Ok(f.open(&id));
+                }
+                _ => {}
+            }
+            let Some(id) = who else { return fail(401, "You are signed out. Sign in again.") };
+            match path {
+                "logout" => {
+                    f.sessions.remove(token.unwrap());
+                    Ok(json!({}))
+                }
+                "password" | "account/delete" => {
+                    let a = f.accounts.iter_mut().find(|a| a["account_id"] == id.as_str()).unwrap();
+                    if a["auth_key"] != b["auth_key"] {
+                        return fail(403, "Wrong password.");
+                    }
+                    f.sessions.retain(|_, v| *v != id);
+                    if path == "password" {
+                        for (to, from) in [("salt", "salt"), ("kdf", "kdf"), ("auth_key", "new_auth_key"), ("wrapped_key", "wrapped_key")] {
+                            a[to] = b[from].clone();
+                        }
+                        return Ok(f.open(&id));
+                    }
+                    f.accounts.retain(|a| a["account_id"] != id.as_str());
+                    f.entries.remove(&id);
+                    Ok(json!({}))
+                }
+                "entries/list" => {
+                    // Small pages, so the paging is exercised.
+                    let after = b["after"].as_str().unwrap_or("").to_string();
+                    let all: Vec<Value> = f.entries.entry(id).or_default().iter().filter(|(k, _)| **k > after).map(|(_, v)| v.clone()).collect();
+                    Ok(json!({ "entries": all[..all.len().min(20)], "more": all.len() > 20 }))
+                }
+                "entries/put" => {
+                    let list = b["entries"].as_array().unwrap();
+                    assert!(list.len() <= PER_CALL);
+                    for e in list {
+                        f.entries.entry(id.clone()).or_default().insert(e["id"].as_str().unwrap().to_string(), e.clone());
+                    }
+                    Ok(json!({ "stored": list.len() }))
+                }
+                "entries/delete" => {
+                    for i in b["ids"].as_array().unwrap() {
+                        f.entries.entry(id.clone()).or_default().remove(i.as_str().unwrap());
+                    }
+                    Ok(json!({}))
+                }
+                _ => fail(404, "Not found."),
+            }
+        }
+    }
+
+    fn entry(seed_byte: u8) -> Entry {
+        let seed = Zeroizing::new([seed_byte; 32]);
+        let public = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+        let view = EntryView { address: bs58::encode(public).into_string(), prefix_len: 3, suffix_len: 0, tries: 42, at: 1_700_000_000_000 + seed_byte as u64 };
+        Entry { view, seed }
+    }
+    fn entries(n: u8) -> Vec<Entry> {
+        (1..=n).map(entry).collect()
+    }
+    fn client(server: &Server) -> Backup {
+        Backup::new(Box::new(server.clone()))
+    }
+    fn addresses(l: &Listing) -> Vec<String> {
+        l.entries.iter().map(|e| e.address.clone()).collect()
+    }
+
+    /// The whole journey through `wire`: used with the in-memory server and with a real one.
+    fn journey(make: &dyn Fn() -> Backup, name: &str) {
+        let mut b = make();
+        assert!(b.register(name, "password1", FAST).is_err());
+        assert!(b.register("x", PW, FAST).is_err());
+        assert!(b.register("tedkj", PW, FAST).unwrap_err().contains("6 to 32"));
+        assert!(b.register("someone@example.com", PW, FAST).unwrap_err().contains("email"));
+        let recovery = b.register(name, PW, FAST).unwrap();
+        assert_eq!(recovery.len(), 39);
+        assert_eq!(b.username(), Some(name));
+        assert!(make().register(name, PW, FAST).unwrap_err().contains("taken"));
+        assert_eq!(b.upload(entries(7)).unwrap(), 7);
+        // Backing the same keys up again changes nothing.
+        b.upload(entries(3)).unwrap();
+        b.logout();
+        assert!(b.list().is_err());
+
+        // Another PC: wrong password, then the right one.
+        let mut b = make();
+        assert!(b.login(name, PW2).unwrap_err().contains("Wrong username or password"));
+        assert!(b.login("nobody-here", PW).unwrap_err().contains("Wrong username or password"));
+        b.login(&name.to_uppercase(), PW).unwrap();
+        let listing = b.list().unwrap();
+        assert_eq!((listing.entries.len(), listing.unreadable), (7, 0));
+        assert_eq!(listing.entries[0].address, entry(7).view.address, "newest first");
+        let back = b.copies(&addresses(&listing)).unwrap();
+        assert!(back.iter().all(|e| e.is_consistent()));
+        assert_eq!(back.iter().find(|e| e.view == entry(4).view).unwrap().seed[..], [4u8; 32]);
+
+        // Remove one, then change the password.
+        b.remove(&[entry(2).view.address]).unwrap();
+        assert_eq!(b.list().unwrap().entries.len(), 6);
+        assert!(b.change_password(PW2, PW2, FAST).unwrap_err().contains("Wrong password"));
+        assert!(b.change_password(PW, "abc", FAST).is_err());
+        b.change_password(PW, PW2, FAST).unwrap();
+        assert_eq!(b.list().unwrap().entries.len(), 6);
+        assert!(make().login(name, PW).is_err());
+
+        // Forgotten password: the recovery key sets a new one and the keys are still readable.
+        let mut b = make();
+        assert!(b.recover(name, "AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA", PW, FAST).is_err());
+        assert!(b.recover(name, "nonsense", PW, FAST).is_err());
+        assert!(b.recover(name, &recovery, "abc", FAST).is_err());
+        b.recover(name, &recovery.to_lowercase().replace('-', " "), PW, FAST).unwrap();
+        assert_eq!(b.list().unwrap().entries.len(), 6);
+        assert!(make().login(name, PW2).is_err());
+
+        // Deleting the account needs the password and leaves nothing behind.
+        assert!(b.delete_account(PW2).unwrap_err().contains("Wrong password"));
+        b.delete_account(PW).unwrap();
+        assert_eq!(b.username(), None);
+        assert!(make().login(name, PW).is_err());
+    }
+
+    #[test]
+    fn the_whole_journey() {
+        let server = Server::default();
+        journey(&|| client(&server), "tester");
+        let f = server.0.lock().unwrap();
+        assert!(f.accounts.is_empty() && f.entries.is_empty());
+    }
+
+    #[test]
+    fn the_server_holds_nothing_readable() {
+        let server = Server::default();
+        let mut b = client(&server);
+        let recovery = b.register("tester", PW, FAST).unwrap();
+        b.upload(entries(5)).unwrap();
+        let held = {
+            let f = server.0.lock().unwrap();
+            format!("{:?} {:?}", f.accounts, f.entries)
+        };
+        let e = entry(3);
+        let secret = bs58::encode([[3u8; 32].as_slice(), &bs58::decode(&e.view.address).into_vec().unwrap()].concat()).into_string();
+        for needle in [PW, recovery.as_str(), e.view.address.as_str(), secret.as_str(), &B64.encode([3u8; 32]), &hex(&[3u8; 32])] {
+            assert!(!held.contains(needle), "the server can read {needle}");
+        }
+        // The vault key itself is not there either: it is only there wrapped.
+        let key = b.session.as_ref().unwrap().key.clone();
+        assert!(!held.contains(&B64.encode(&key[..])));
+    }
+
+    #[test]
+    fn boxes_that_were_moved_or_changed_are_not_trusted() {
+        let server = Server::default();
+        let mut b = client(&server);
+        b.register("tester", PW, FAST).unwrap();
+        b.upload(entries(5)).unwrap();
+        let mine = b.session.as_ref().unwrap().account_id.clone();
+        let mut other = client(&server);
+        other.register("evelyn", PW, FAST).unwrap();
+        other.upload(vec![entry(99)]).unwrap();
+        let theirs = other.session.as_ref().unwrap().account_id.clone();
+        {
+            let mut f = server.0.lock().unwrap();
+            let foreign = f.entries[&theirs].values().next().unwrap().clone();
+            let boxes = f.entries.get_mut(&mine).unwrap();
+            let ids: Vec<String> = boxes.keys().cloned().collect();
+            // Swap the contents of two boxes, and plant a box from another account.
+            let (a, c) = (boxes[&ids[0]].clone(), boxes[&ids[1]].clone());
+            boxes.get_mut(&ids[0]).unwrap()["ct"] = c["ct"].clone();
+            boxes.get_mut(&ids[0]).unwrap()["nonce"] = c["nonce"].clone();
+            boxes.get_mut(&ids[1]).unwrap()["ct"] = a["ct"].clone();
+            boxes.get_mut(&ids[1]).unwrap()["nonce"] = a["nonce"].clone();
+            let mut planted = foreign;
+            planted["id"] = json!("ffffffffffffffff");
+            boxes.insert("ffffffffffffffff".into(), planted);
+        }
+        let listing = b.list().unwrap();
+        assert_eq!((listing.entries.len(), listing.unreadable), (3, 3));
+        assert!(b.copies(&[entry(99).view.address]).is_err());
+    }
+
+    #[test]
+    fn a_server_cannot_weaken_the_password_step_or_swap_the_key() {
+        let server = Server::default();
+        client(&server).register("tester", PW, FAST).unwrap();
+        server.0.lock().unwrap().force_kdf = Some(json!({ "m_kib": 4, "t": 1, "p": 1 }));
+        assert!(client(&server).login("tester", PW).unwrap_err().contains("does not accept"));
+        server.0.lock().unwrap().force_kdf = None;
+        // The server hands out another account's wrapped key.
+        client(&server).register("evelyn", PW, FAST).unwrap();
+        {
+            let mut f = server.0.lock().unwrap();
+            let eve = f.accounts[1]["wrapped_key"].clone();
+            f.accounts[0]["wrapped_key"] = eve;
+        }
+        assert!(client(&server).login("tester", PW).unwrap_err().contains("does not open"));
+    }
+
+    #[test]
+    fn a_dead_session_signs_the_app_out() {
+        let server = Server::default();
+        let mut b = client(&server);
+        b.register("tester", PW, FAST).unwrap();
+        server.0.lock().unwrap().sessions.clear();
+        assert!(b.upload(entries(1)).unwrap_err().contains("signed out"));
+        assert_eq!(b.username(), None);
+    }
+
+    #[test]
+    fn large_batches_are_split() {
+        let server = Server::default();
+        let mut b = client(&server);
+        b.register("tester", PW, FAST).unwrap();
+        // 450 distinct keys: the stand-in server refuses more than 200 per call.
+        let many: Vec<Entry> = (0..450u32)
+            .map(|i| {
+                let mut seed = Zeroizing::new([0u8; 32]);
+                seed[..4].copy_from_slice(&i.to_le_bytes());
+                let address = bs58::encode(SigningKey::from_bytes(&seed).verifying_key().to_bytes()).into_string();
+                Entry { view: EntryView { address, prefix_len: 0, suffix_len: 3, tries: 1, at: i as u64 }, seed }
+            })
+            .collect();
+        let all: Vec<String> = many.iter().map(|e| e.view.address.clone()).collect();
+        assert_eq!(b.upload(many).unwrap(), 450);
+        assert_eq!(b.list().unwrap().entries.len(), 450);
+        b.remove(&all[..300]).unwrap();
+        assert_eq!(b.list().unwrap().entries.len(), 150);
+    }
+
+    /// The same journey over real HTTP. VV_TEST_API says where: a server on this PC
+    /// (`wrangler dev` in `api`), or the real one, where the test makes one account with a random
+    /// name and deletes it again at the end.
+    #[test]
+    #[ignore]
+    fn the_whole_journey_over_http() {
+        let Ok(url) = std::env::var("VV_TEST_API") else {
+            eprintln!("VV_TEST_API is not set, so this was skipped");
+            return;
+        };
+        assert!(url.starts_with("http://127.0.0.1:") || url == API, "this test only talks to this PC or the real backup server");
+        let name = format!("journey-{}", hex(&random::<4>()));
+        journey(&|| Backup::new(Box::new(Http::new(&url))), &name);
+    }
+
+    /// Makes the public demo account on the real server, for the site's "what the server sees":
+    /// one vanity key (ending in "vv") backed up with the app's real code and real password
+    /// settings. The password and recovery key are random and thrown away; nobody can open it.
+    /// Run only on purpose: VV_DEMO=1.
+    #[test]
+    #[ignore]
+    fn make_the_demo_account() {
+        if std::env::var("VV_DEMO").as_deref() != Ok("1") {
+            eprintln!("VV_DEMO is not 1, so this was skipped");
+            return;
+        }
+        let (seed, address, tries) = (1u64..)
+            .find_map(|n| {
+                let seed = Zeroizing::new(random::<32>());
+                let a = bs58::encode(SigningKey::from_bytes(&seed).verifying_key().to_bytes()).into_string();
+                a.ends_with("vv").then_some((seed, a, n))
+            })
+            .unwrap();
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        let entry = Entry { view: EntryView { address: address.clone(), prefix_len: 0, suffix_len: 2, tries, at }, seed };
+        let password = format!("demo-{}-Vault", hex(&random::<24>()));
+        let mut b = Backup::new(Box::new(Http::new(API)));
+        b.register("vanityvault-demo", &password, vault::DEFAULT_KDF).unwrap();
+        assert_eq!(b.upload(vec![entry]).unwrap(), 1);
+        b.logout();
+        println!("demo account made: vanityvault-demo, one key for {address}");
+    }
+
+    #[test]
+    fn only_the_remembered_account_skips_the_vault_password() {
+        assert!(is_known(Some("plum.trombone"), "plum.trombone"));
+        assert!(is_known(Some("plum.trombone"), "  Plum.Trombone "));
+        assert!(!is_known(Some("plum.trombone"), "plum.trombone2"));
+        assert!(!is_known(None, "plum.trombone"));
+        assert!(!is_known(Some("plum.trombone"), ""));
+    }
+
+    #[test]
+    fn a_sign_in_under_the_remembered_name_must_be_the_remembered_account() {
+        // The same account: no vault password needed.
+        assert!(!unproven(Some(("ted.vault", "aa11")), Some("ted.vault"), Some("aa11")));
+        // An account made later under the same name has another key, so another mark.
+        assert!(unproven(Some(("ted.vault", "bb22")), Some("ted.vault"), Some("aa11")));
+        // A vault that remembered its account by name only can't tell: it asks, once.
+        assert!(unproven(Some(("ted.vault", "aa11")), Some("ted.vault"), None));
+        // Another name, or no remembered account, is `owner`'s to judge, before the sign-in.
+        assert!(!unproven(Some(("someone.else", "bb22")), Some("ted.vault"), Some("aa11")));
+        assert!(!unproven(Some(("ted.vault", "aa11")), None, None));
+        assert!(!unproven(None, Some("ted.vault"), Some("aa11")));
+    }
+
+    #[test]
+    fn nothing_is_asked_before_the_vault_opens_or_after_it_locks() {
+        let ask = Ask::default();
+        assert!(!ask.open.load(Ordering::SeqCst), "closed from the start");
+        ask.reopen();
+        ask.trusted.store(true, Ordering::SeqCst);
+        let (tx, rx) = mpsc::channel();
+        ask.pending.lock().unwrap().insert(1, tx);
+        ask.close();
+        assert_eq!(rx.recv().unwrap(), false, "a waiting question is answered with don't send");
+        assert!(!ask.open.load(Ordering::SeqCst));
+        assert!(!ask.trusted.load(Ordering::SeqCst), "stop showing these ends with the lock");
+    }
+}

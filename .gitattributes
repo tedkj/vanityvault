@@ -1,0 +1,4 @@
+# Every file is checked out byte for byte as it was committed, on every machine. Without this, Git
+# on Windows may turn line ends into CR LF, and the graphics card's program (kernel/grind.cl), which
+# is built into the exe as text, would differ between one build machine and the next.
+* -text

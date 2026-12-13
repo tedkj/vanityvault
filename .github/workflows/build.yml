@@ -1,0 +1,282 @@
+# Builds every part of a release on GitHub's own machine and attests it: a signed statement, kept
+# by GitHub, that these exact bytes were built from this commit by this file. The parts are code
+# signed afterwards, on the maker's PC, and signing only adds a signature.
+#
+# A release takes two runs:
+#
+#   1. A tag is pushed. `parts` builds the app exe and the uninstaller, and `attest-parts`
+#      attests both. The maker signs the two files and puts them in the tag's draft release.
+#   2. This workflow is started by hand on the same tag with "installer" ticked. `signed` fetches
+#      the signed files. `installer` checks that each is the attested file plus a signature, by
+#      the release certificate, and wraps them in the installer, unsigned; `attest-installer`
+#      attests that. The maker signs the installer and publishes the release.
+#
+# The jobs that build run other people's code (npm packages, Rust crates and their build
+# scripts), so they get no way to attest anything: only the two small `attest-` jobs can, and
+# those run nothing but GitHub's own attest action on the files the build handed over.
+#
+# So nothing in a release was built on the maker's PC. The release holds each file as built here
+# (`..._unsigned.exe`) next to the signed one, and the README shows how to compare them.
+#
+# Check a file (this workflow can also be started by hand on any branch, so name the tag):
+#   gh attestation verify <file>_unsigned.exe --repo tedkj/vanityvault
+#     --signer-workflow tedkj/vanityvault/.github/workflows/build.yml --source-ref refs/tags/v<version>
+name: Build
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      installer:
+        description: Build the installer from the signed parts in this tag's draft release
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  # The official NSIS 3.13 zip. installer\build.ps1 also pins the hash of the whole unpacked folder.
+  NSIS_URL: https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13.zip
+  NSIS_SHA256: ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8
+  # The release certificate (Certum, "Open Source Developer Ted Kenneth Johansen"), by its SHA-1 thumbprint.
+  SIGNER: 852FB4BA6F963983E6C916EDC4D94DC36C597E45
+
+jobs:
+  parts:
+    if: ${{ !inputs.installer }}
+    runs-on: windows-2022
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24.13.0
+
+      # One program a step here: a step reports only its last command's result. The longer steps
+      # below check each program's result themselves and stop with `throw`.
+      - name: Rust 1.99.1
+        run: rustup toolchain install 1.99.1 --profile minimal --no-self-update
+
+      - name: Rust 1.99.1, as the default
+        run: rustup default 1.99.1
+
+      - name: Interface, packages
+        working-directory: app
+        run: npm ci
+
+      - name: Interface, build
+        working-directory: app
+        run: npm run build
+
+      # No build path in the exe: every folder is remapped to a neutral prefix, as installer\build.ps1 does.
+      - name: Exe
+        working-directory: app/src-tauri
+        shell: pwsh
+        run: |
+          $app = (Resolve-Path ..).Path
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
+          $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { "$env:USERPROFILE\.rustup" }
+          $remaps = @("$env:USERPROFILE=/home", "$cargoHome=/cargo", "$rustupHome=/rustup", "$app=/src")
+          # Control Flow Guard: Windows checks every indirect call in the exe against the list of real functions.
+          $env:RUSTFLAGS = (@($remaps | ForEach-Object { "--remap-path-prefix=$_" }) + "-Ccontrol-flow-guard") -join " "
+          cargo build --release --locked --features tauri/custom-protocol
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $out = "$env:GITHUB_WORKSPACE\VanityVault_${version}_unsigned.exe"
+          Copy-Item target\release\vanityvault.exe $out
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "EXE=$out" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "sha256  $((Get-FileHash $out -Algorithm SHA256).Hash.ToLowerInvariant())"
+
+      - name: NSIS 3.13
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP\nsis.zip"
+          curl.exe -sSL --retry 5 --retry-delay 5 -o $zip $env:NSIS_URL
+          if ($LASTEXITCODE -ne 0) { throw "the NSIS download failed" }
+          $h = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($h -ne $env:NSIS_SHA256) { throw "the NSIS zip's hash is $h" }
+          Expand-Archive $zip "$env:RUNNER_TEMP\nsis"
+          "VANITYVAULT_NSIS=$env:RUNNER_TEMP\nsis\nsis-3.13" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      # The uninstaller has no part of the exe in it: it is the same file whichever exe the
+      # installer is built around, so it can be built, attested and signed before the installer.
+      - name: Uninstaller
+        shell: pwsh
+        run: |
+          $out = "$env:GITHUB_WORKSPACE\VanityVault_${env:VERSION}_uninstall_unsigned.exe"
+          app\installer\build.ps1 -SkipCargo -UninstallerOut $out
+          "UNINSTALLER=$out" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: parts
+          path: |
+            ${{ env.EXE }}
+            ${{ env.UNINSTALLER }}
+          if-no-files-found: error
+
+  attest-parts:
+    needs: parts
+    runs-on: windows-2022
+    permissions:
+      id-token: write
+      attestations: write
+      actions: read
+    steps:
+      # Nothing is attested for a commit whose tests did not pass. Pushing the commit to main
+      # started them (test.yml); the tag is pushed right after, so this waits for them to finish.
+      # A tag on a commit that was never pushed to main has no test run, and gets no attestation.
+      - name: The tests are green for this commit
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for ($i = 0; $i -lt 120; $i++) {
+            $t = gh run list --workflow test.yml --commit $env:GITHUB_SHA --event push -R $env:GITHUB_REPOSITORY --json status,conclusion --jq '.[0] | .status + " " + (.conclusion // "")'
+            if ($t -like "completed *") { break }
+            Start-Sleep 30
+          }
+          if ($t -ne "completed success") { throw "the tests for $env:GITHUB_SHA are '$t', not 'completed success'" }
+          "tests: success for $env:GITHUB_SHA"
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: parts
+          path: parts
+
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: parts/*.exe
+
+  # The draft release is only visible with write access, so this job has it and does nothing but
+  # fetch four files. The job that builds has no write access to the repository.
+  signed:
+    if: ${{ inputs.installer }}
+    runs-on: windows-2022
+    permissions:
+      contents: write
+    steps:
+      - name: The parts, as built and as signed, from the draft release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ($env:GITHUB_REF_TYPE -ne "tag") { throw "start this on a tag, not on $env:GITHUB_REF" }
+          New-Item -ItemType Directory signed | Out-Null
+          gh release download $env:GITHUB_REF_NAME -R $env:GITHUB_REPOSITORY -D signed -p "VanityVault_*_unsigned.exe" -p "VanityVault_*_uninstall_unsigned.exe" -p "VanityVault_*_portable.exe" -p "VanityVault_*_uninstall_signed.exe"
+          if ($LASTEXITCODE -ne 0) { throw "could not fetch the signed parts from the draft release" }
+          Get-ChildItem signed | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name }
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: signed
+          path: signed
+          if-no-files-found: error
+
+  installer:
+    needs: signed
+    runs-on: windows-2022
+    permissions:
+      contents: read
+      attestations: read
+      actions: read
+    steps:
+      # No installer for a commit whose tests did not pass (test.yml runs them on every push to main).
+      - name: The tests are green for this commit
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $t = gh run list --workflow test.yml --commit $env:GITHUB_SHA --event push -R $env:GITHUB_REPOSITORY --json conclusion --jq '.[0].conclusion'
+          if ($t -ne "success") { throw "the tests for $env:GITHUB_SHA are '$t', not 'success'" }
+          "tests: success for $env:GITHUB_SHA"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: signed
+          path: signed
+
+      # Each signed file must be a file this workflow built from this tag, plus a signature by the
+      # release certificate. The Authenticode hash covers every byte of a program except its
+      # signature, so equal hashes mean the same program.
+      - name: Check the signed parts
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = (Select-String -Path app\src-tauri\Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $pairs = @(
+            @("signed\VanityVault_${version}_unsigned.exe", "signed\VanityVault_${version}_portable.exe"),
+            @("signed\VanityVault_${version}_uninstall_unsigned.exe", "signed\VanityVault_${version}_uninstall_signed.exe")
+          )
+          foreach ($p in $pairs) {
+            $built, $signed = $p
+            gh attestation verify $built --repo $env:GITHUB_REPOSITORY --signer-workflow "$env:GITHUB_REPOSITORY/.github/workflows/build.yml" --source-ref $env:GITHUB_REF --source-digest $env:GITHUB_SHA
+            if ($LASTEXITCODE -ne 0) { throw "$built was not built by this workflow from $env:GITHUB_REF" }
+            $a = (Get-AppLockerFileInformation -Path $built).Hash.HashDataString
+            $b = (Get-AppLockerFileInformation -Path $signed).Hash.HashDataString
+            if (-not $a -or $a -ne $b) { throw "$signed is not $built plus a signature ($b, built $a)" }
+            $s = Get-AuthenticodeSignature -LiteralPath $signed
+            if ($s.Status -ne "Valid") { throw "$signed's signature is $($s.Status): $($s.StatusMessage)" }
+            if (-not $s.SignerCertificate -or $s.SignerCertificate.Thumbprint -ne $env:SIGNER) { throw "$signed is not signed by the release certificate" }
+            if (-not $s.TimeStamperCertificate) { throw "$signed's signature has no timestamp" }
+            "ok  $signed  same program as $built ($a), signed by $($s.SignerCertificate.Subject.Split(',')[0])"
+          }
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: NSIS 3.13
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP\nsis.zip"
+          curl.exe -sSL --retry 5 --retry-delay 5 -o $zip $env:NSIS_URL
+          if ($LASTEXITCODE -ne 0) { throw "the NSIS download failed" }
+          $h = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($h -ne $env:NSIS_SHA256) { throw "the NSIS zip's hash is $h" }
+          Expand-Archive $zip "$env:RUNNER_TEMP\nsis"
+          "VANITYVAULT_NSIS=$env:RUNNER_TEMP\nsis\nsis-3.13" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      # The installer around the signed exe and the signed uninstaller. makensis builds the
+      # uninstaller again and swap.ps1 only packs the signed one if it is that same file.
+      - name: Installer
+        shell: pwsh
+        run: |
+          $rel = "app\src-tauri\target\release"
+          New-Item -ItemType Directory -Force $rel | Out-Null
+          Copy-Item "signed\VanityVault_${env:VERSION}_portable.exe" "$rel\vanityvault.exe"
+          $out = "$env:GITHUB_WORKSPACE\VanityVault_${env:VERSION}_x64-setup_unsigned.exe"
+          app\installer\build.ps1 -SkipCargo -SignedUninstaller "$env:GITHUB_WORKSPACE\signed\VanityVault_${env:VERSION}_uninstall_signed.exe" -Out $out
+          "INSTALLER=$out" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: installer
+          path: ${{ env.INSTALLER }}
+          if-no-files-found: error
+
+  attest-installer:
+    needs: installer
+    runs-on: windows-2022
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: installer
+          path: installer
+
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: installer/*.exe
