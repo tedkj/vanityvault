@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { focus } from './focus';
+  import { focus, trap } from './focus';
   // "Use in Jupiter Wallet": a click-by-click guide for importing one key into the Jupiter Wallet
   // browser extension. The app does not talk to the wallet: it copies the secret key (out of
   // clipboard history, cleared after 30 seconds) and shows what to click. The pictures are drawn
@@ -15,7 +15,7 @@
     { t: 'Import, not create', p: 'On the welcome screen, click <b>Import an existing wallet</b>.' },
     { t: 'Choose Private Key', p: 'A vanity address has no seed phrase, so click <b>Private Key</b>.' },
     { t: 'Paste the key', p: 'Type your vault password and copy the secret key here. Paste it into the box in Jupiter Wallet and click <b>Next</b>.' },
-    { t: 'Check the address', p: 'Finish the import in Jupiter Wallet. The new wallet it shows must have exactly this address:' },
+    { t: 'Check the address', p: 'Finish the import in Jupiter Wallet. The new wallet it shows must have exactly this address. Your wallet\'s seed phrase does <b>not</b> back up an imported key, so keep it in this vault or in VanityCloud too.' },
   ];
   let at = $state(0);
   let copied = $state(false);
@@ -53,7 +53,7 @@
 <svelte:window onkeydown={onKey} />
 
 <div class="veil">
-  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="jup-t">
+  <div class="sheet" role="dialog" aria-modal="true" use:trap aria-labelledby="jup-t">
     <div class="label"><img class="mark" src={logo} alt="" />Use in Jupiter Wallet &middot; step {at + 1} of {steps.length}</div>
     <h2 id="jup-t">{steps[at].t}</h2>
     <!-- eslint-disable-next-line svelte/no-at-html-tags -->

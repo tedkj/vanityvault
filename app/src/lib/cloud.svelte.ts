@@ -31,6 +31,10 @@ export const cloud = $state({
   ended: '',
 });
 
+// A recovery key (VanityCloud's, or a renewed one of either kind) that was just made and that the user has not said they saved. Kept
+// apart from every screen, and from `reset`: it is shown once, so nothing else may take it away.
+export const newKey = $state({ value: '', username: '', kind: 'cloud' as 'vault' | 'cloud', renewed: false });
+
 export async function sync() {
   const s = await engine.backupStatus();
   if (cloud.signedIn && !s.signedIn) cloud.ended = cloud.username;
@@ -62,19 +66,22 @@ export function reset() {
 const keys = (n: number) => `${n.toLocaleString('en-US')} ${n === 1 ? 'key' : 'keys'}`;
 
 /** Runs one key action at a time. On a failure, even a "Don't send" halfway through a big job,
- *  the list is fetched again, since the batches before it are stored. */
-async function run(what: string, fn: () => Promise<string>) {
-  if (cloud.busy) return;
+ *  the list is fetched again, since the batches before it are stored. Returns whether it worked. */
+async function run(what: string, fn: () => Promise<string>): Promise<boolean> {
+  if (cloud.busy) return false;
   cloud.busy = what;
   cloud.err = cloud.note = '';
+  let ok = false;
   try {
     cloud.note = await fn();
+    ok = true;
   } catch (e) {
     cloud.err = String(e);
     await sync().catch(() => {});
     if (cloud.signedIn) await load().catch(() => {});
   }
   cloud.busy = '';
+  return ok;
 }
 
 export const upload = (addresses: string[]) =>

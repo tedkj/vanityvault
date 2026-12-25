@@ -9,6 +9,7 @@ mod pattern;
 mod single;
 mod vault;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tauri::{Emitter, Manager};
 
@@ -26,10 +27,41 @@ impl<T> Held<T> for Mutex<T> {
     }
 }
 
-/// The user read that keys would be lost and closes the app all the same.
-#[tauri::command]
-fn close_anyway(app: tauri::AppHandle) {
+/// The user read what would be lost and closes the app all the same. Giving up a recovery key
+/// (`why` is "key") is not giving up found keys: if those can't be written, that is asked next.
+#[tauri::command(async)]
+fn close_anyway(app: tauri::AppHandle, why: String) {
+    if why == "key" {
+        let engine = app.state::<engine::Engine>();
+        engine.stop();
+        engine.settle(std::time::Duration::from_secs(3));
+        if let Err(e) = app.state::<engine::SharedVault>().held().flush() {
+            let _ = app.emit("close-blocked", e);
+            return;
+        }
+    }
     app.exit(0);
+}
+
+/// True while a recovery key is on screen that the user has not said they saved. It is shown once,
+/// so closing the window then takes a second word (`close-blocked`).
+static UNSAVED_KEY: AtomicBool = AtomicBool::new(false);
+
+/// Runs something that makes a recovery key. From the first moment, closing the window asks: the
+/// key may be in force before it is on screen. After a success the window takes over
+/// (`key_on_screen`).
+pub(crate) fn making_key<T>(make: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    UNSAVED_KEY.store(true, Ordering::SeqCst);
+    let made = make();
+    if made.is_err() {
+        UNSAVED_KEY.store(false, Ordering::SeqCst);
+    }
+    made
+}
+
+#[tauri::command]
+fn key_on_screen(on: bool) {
+    UNSAVED_KEY.store(on, Ordering::SeqCst);
 }
 
 /// Opens one of two pages in the default browser, from the About screen: the website or the
@@ -95,6 +127,11 @@ fn main() {
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let app = window.app_handle();
+                if UNSAVED_KEY.load(Ordering::SeqCst) {
+                    api.prevent_close();
+                    let _ = app.emit("close-blocked", "key");
+                    return;
+                }
                 let engine = app.state::<engine::Engine>();
                 engine.stop();
                 // A thread may be in its last batch with a find in it: give it a moment.
@@ -107,6 +144,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             close_anyway,
+            key_on_screen,
             open_page,
             engine::about,
             engine::engine_details,
@@ -122,7 +160,9 @@ fn main() {
             engine::vault_unlock,
             engine::vault_accept,
             engine::vault_recover,
+            engine::vault_renew_recovery,
             engine::vault_lock,
+            engine::vault_set_aside,
             engine::vault_list,
             engine::vault_check,
             engine::vault_destroy,
@@ -141,6 +181,7 @@ fn main() {
             backup::backup_restore,
             backup::backup_remove,
             backup::backup_password,
+            backup::backup_renew_recovery,
             backup::backup_delete_account,
             backup::net_answer,
             clip::copy_private,

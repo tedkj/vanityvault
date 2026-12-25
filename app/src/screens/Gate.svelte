@@ -4,6 +4,7 @@
 
   // `hunting`: a hunt is running under the locked vault, and `onStopHunt` stops it.
   // `finished`: a hunt found what it was after while the vault was locked.
+  // `onAside`: the vault file was moved aside, to where it says, and there is no vault now.
   // `note`: something that went wrong when the vault locked, for the user to read.
   let {
     status,
@@ -12,12 +13,13 @@
     finished = false,
     note = '',
     onStopHunt = () => {},
-  }: { status: Status; onOpen: () => void; hunting?: boolean; finished?: boolean; note?: string; onStopHunt?: () => void } = $props();
+    onAside = () => {},
+  }: { status: Status; onOpen: () => void; onAside?: (path: string) => void; hunting?: boolean; finished?: boolean; note?: string; onStopHunt?: () => void } = $props();
 
   // The gate is remounted whenever the status changes, so reading it once is right.
   // svelte-ignore state_referenced_locally
   // 'notice' is the warning after the vault opened as an older or changed file (see `found`).
-  let mode = $state<'password' | 'recovery' | 'unlock' | 'forgot' | 'notice'>(status === 'none' ? 'password' : 'unlock');
+  let mode = $state<'password' | 'recovery' | 'unlock' | 'forgot' | 'notice' | 'aside'>(status === 'none' ? 'password' : 'unlock');
   let found = $state<Opened>('open');
   let password = $state('');
   let confirm = $state('');
@@ -30,9 +32,9 @@
 
   const setting = $derived(mode === 'password' || mode === 'forgot');
   const ready = $derived(
-    mode === 'notice' ? true : mode === 'unlock' ? !!password : setting ? strength.ok && password === confirm && (mode === 'password' || !!recoveryIn.trim()) : saved,
+    mode === 'notice' || mode === 'aside' ? true : mode === 'unlock' ? !!password : setting ? strength.ok && password === confirm && (mode === 'password' || !!recoveryIn.trim()) : saved,
   );
-  const words = ['Too easy to guess', 'Too easy to guess', 'Still weak', 'Good', 'Strong'];
+  const words = ['Too easy to guess', 'Too easy to guess', 'Weak', 'Almost there', 'Strong'];
 
   $effect(() => {
     const p = password;
@@ -51,6 +53,8 @@
       if (mode === 'password') {
         recoveryOut = await engine.create(password);
         mode = 'recovery';
+      } else if (mode === 'aside') {
+        onAside(await engine.vaultSetAside());
       } else if (mode === 'notice') {
         await engine.vaultAccept();
         onOpen();
@@ -88,8 +92,9 @@
   $effect(() => {
     if (mode !== 'recovery') return;
     engine.touch();
+    engine.keyOnScreen(true);
     const id = setInterval(() => engine.touch(), 60_000);
-    return () => clearInterval(id);
+    return () => (clearInterval(id), engine.keyOnScreen(false));
   });
   const enter = (e: KeyboardEvent) => e.key === 'Enter' && go();
 </script>
@@ -102,13 +107,15 @@
       <p class="lead">
         Every key you find is kept on this PC in one encrypted file, and your vault password locks it. Nobody can reset it for you, us included.
       </p>
+      {#if note}<div class="hint aside">{note}</div>{/if}
+      <div class="hint">Backed up to VanityCloud on another PC? Make a vault here first, then sign in under Backup to bring your keys over.</div>
       <div class="hint">A vault is only as safe as the PC it is on. For larger amounts, use a PC you know is clean.</div>
     {:else if mode === 'recovery'}
       <div class="label">Step 2 of 2</div>
       <h1>Your vault recovery <em class="s grad">key.</em></h1>
       <p class="lead">
         If you ever forget your vault password, this is the only other way in. It's shown this one time only, so print it or write it down and keep
-        it somewhere safe.
+        it somewhere safe. If you lose it, you can make a new one in the Vault, as long as you still know the password.
       </p>
       <KeyCard kind="vault" value={recoveryOut} />
       <label class="tick"><input type="checkbox" bind:checked={saved} /> I have saved my vault recovery key</label>
@@ -116,7 +123,7 @@
       <div class="label">Vault locked</div>
       <h1>Welcome <em class="s">back.</em></h1>
       <p class="lead">Type your vault password to open the vault.</p>
-      {#if note}<div class="hint bad">{note}</div>{/if}
+      {#if note}<div class="hint bad" role="alert">{note}</div>{/if}
       {#if hunting}
         <div class="hint live">
           <i></i>Your hunt is still running. What it finds is locked into the vault file and joins your keys when you unlock.
@@ -132,8 +139,28 @@
         This PC last saved a newer version of your vault than the file that is here now, so keys you found since then may be missing. It happens
         when a backup or a sync tool puts an old file back.
       </p>
+      <p class="lead">Any key in it that can't be read is left out of your list, but stays in the file. A find still waiting for your unlock that can't be read is not kept.</p>
       <p class="lead">If that was you, open it. If not, lock it and put the newer file back first.</p>
       {#if hunting}<p class="lead">Your hunt's finds since the lock are kept in this file when you lock it, so stop the hunt before you replace the file.</p>{/if}
+    {:else if mode === 'notice' && found === 'damaged'}
+      <div class="label">Check this first</div>
+      <h1>Part of this vault file is <em class="s">damaged.</em></h1>
+      <p class="lead">
+        Some of what is in it can't be read. Every key that can be read is fine and still yours. A failing disk can do this, and so can another
+        program that wrote to the file or took keys out of it.
+      </p>
+      <p class="lead">
+        If you have an older copy of the file, lock it and put that back. Or open it and carry on with the keys that are left: a key that can't be
+        read stays in the file, unused. (A find still waiting for your unlock that can't be read is not kept.) Keys you backed up can be restored from VanityCloud.
+      </p>
+    {:else if mode === 'aside'}
+      <div class="label">Start again</div>
+      <h1>Set this vault <em class="s">aside.</em></h1>
+      <p class="lead">
+        Without the vault password or the vault recovery key, nobody can open this vault, us included. You can set it aside and start a new one
+        on this PC.
+      </p>
+      <p class="lead">Nothing is deleted. The old file gets a new name and stays where it is, in case the password or the recovery key turns up.</p>
     {:else if mode === 'notice'}
       <div class="label">Check this first</div>
       <h1>This vault file was <em class="s">changed.</em></h1>
@@ -151,7 +178,7 @@
       <input class="in mono" bind:value={recoveryIn} placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX" spellcheck="false" autocomplete="off" autofocus />
     {/if}
 
-    {#if mode !== 'recovery' && mode !== 'notice'}
+    {#if mode !== 'recovery' && mode !== 'notice' && mode !== 'aside'}
       <!-- svelte-ignore a11y_autofocus -->
       <input
         class="in"
@@ -168,15 +195,16 @@
             words work well, for example four random words.{/if}
         </div>
         <input class="in" type="password" bind:value={confirm} placeholder="Type it again" onkeydown={enter} />
-        {#if confirm && confirm !== password}<div class="hint bad">The two don't match yet.</div>{/if}
+        {#if confirm && confirm !== password}<div class="hint bad" role="alert">The two don't match yet.</div>{/if}
       {/if}
     {/if}
 
-    {#if err}<div class="hint bad">{err}</div>{/if}
+    {#if err}<div class="hint bad" role="alert">{err}</div>{/if}
 
     <button class="btn pri" disabled={!ready || busy} onclick={go}>
-      {#if busy}{mode === 'unlock' ? 'Unlocking' : mode === 'notice' ? 'Opening' : 'Locking it in'}<span class="dots"></span>
+      {#if busy}{mode === 'unlock' ? 'Unlocking' : mode === 'notice' ? 'Opening' : mode === 'aside' ? 'Setting it aside' : 'Locking it in'}<span class="dots"></span>
       {:else if mode === 'notice'}Open anyway
+      {:else if mode === 'aside'}Set it aside and start new
       {:else if mode === 'password'}Create vault
       {:else if mode === 'recovery'}Continue
       {:else if mode === 'unlock'}Unlock
@@ -184,12 +212,20 @@
     </button>
 
     {#if mode === 'unlock'}<button class="link" onclick={() => swap('forgot')}>Forgot it? Use your vault recovery key</button>{/if}
-    {#if mode === 'forgot'}<button class="link" onclick={() => swap('unlock')}>Back to password</button>{/if}
+    {#if mode === 'forgot'}
+      <button class="link" onclick={() => swap('unlock')}>Back to password</button>
+      <button class="link" onclick={() => swap('aside')}>Lost both? Start a new vault</button>
+    {/if}
+    {#if mode === 'aside'}<button class="link" onclick={() => swap('forgot')}>Go back</button>{/if}
     {#if mode === 'notice'}<button class="link" onclick={back}>Lock it again</button>{/if}
   </div>
 </div>
 
 <style>
+  .aside {
+    overflow-wrap: anywhere;
+    user-select: text;
+  }
   .live {
     margin: 20px 0 14px;
     padding: 10px 12px;

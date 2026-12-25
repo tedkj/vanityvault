@@ -3,11 +3,11 @@
   import { focus } from '../lib/focus';
   import { big } from '../lib/format';
   import Addr from '../lib/Addr.svelte';
+  import NewRecovery from '../lib/NewRecovery.svelte';
   import DeleteAll from '../lib/DeleteAll.svelte';
   import JupiterGuide from '../lib/JupiterGuide.svelte';
   import jupLogo from '../assets/jupiter.svg';
   import { prefs, type VaultSort } from '../lib/prefs';
-  import { SvelteSet } from 'svelte/reactivity';
   import { cloud, PER_SEND, MAX_CLOUD, upload, restore, drop, sync, load } from '../lib/cloud.svelte';
 
   let {
@@ -18,6 +18,7 @@
     onDeleted,
   }: { entries: Entry[]; onHunt: () => void; onBackup: () => void; onChanged: () => void; onDeleted: () => void } = $props();
   let wiping = $state(false);
+  let renewing = $state(false);
   // The key being walked into Jupiter Wallet, if any.
   let jupiter = $state<Entry | null>(null);
 
@@ -36,8 +37,17 @@
 
   // Picked keys, to do one thing to many at once. Narrow the list down with the filters, pick
   // everything shown, then act.
-  const picked = new SvelteSet<string>();
-  const pick = (address: string, yes: boolean) => (yes ? picked.add(address) : picked.delete(address));
+  // A plain set, replaced as a whole: ticking 10,000 keys one by one took half a minute.
+  let picked = $state.raw(new Set<string>());
+  function pick(addresses: string[], yes: boolean) {
+    const next = new Set(picked);
+    for (const a of addresses) yes ? next.add(a) : next.delete(a);
+    picked = next;
+  }
+  const pickNone = () => ((picked = new Set()), (bulkAsk = ''));
+  // The address of the row a VanityCloud action was started from, so its error shows there.
+  let acted = $state('');
+  const act = (address: string, fn: () => void) => ((acted = address), fn());
   const pickedRows = $derived(all.filter((e) => picked.has(e.address)));
   const pUpload = $derived(on ? pickedRows.filter((e) => here.has(e.address) && !there.has(e.address)) : []);
   const pRestore = $derived(on ? pickedRows.filter((e) => !here.has(e.address)) : []);
@@ -49,14 +59,14 @@
   let bulkPw = $state('');
   const addrs = (list: Entry[]) => list.map((e) => e.address);
   function unpick(list: Entry[]) {
-    for (const e of list) picked.delete(e.address);
+    pick(addrs(list), false);
     bulkAsk = '';
     bulkPw = '';
   }
   /** A cloud action on picked keys. The list is taken when clicked, and unpicked only if it worked. */
-  async function bulk(list: Entry[], fn: (addresses: string[]) => Promise<void>) {
-    await fn(addrs(list));
-    if (!cloud.err) unpick(list);
+  async function bulk(list: Entry[], fn: (addresses: string[]) => Promise<boolean>) {
+    acted = '';
+    if (await fn(addrs(list))) unpick(list);
   }
   // "A copy stays in VanityCloud" comes from the last listing, which another PC may have
   // changed since. So the core asks VanityCloud again before it deletes a key with that promise.
@@ -114,6 +124,10 @@
     return some.sort(sort === 'longest' ? longest : sort === 'az' ? az : newest);
   });
 
+  // Only the first rows are drawn: thousands of them make the window crawl.
+  const STEP = 200;
+  let rows = $state(STEP);
+
   // One key at a time can be open for an action.
   // 'drop' asks before removing a key whose only copy is in VanityCloud.
   // 'ask' is the vault password step before a key is shown ('secret') or saved as a file ('saved').
@@ -123,25 +137,32 @@
   let askBusy = $state(false);
   let copied = $state('');
   let hideTimer = 0;
+  let flashTimer = 0;
+  // Goes up when a password check is cancelled, so its answer is not shown any more.
+  let turn = 0;
 
   function flash(what: string, ms = 1400) {
     copied = what;
-    setTimeout(() => (copied = ''), ms);
+    clearTimeout(flashTimer);
+    flashTimer = window.setTimeout(() => (copied = ''), ms);
   }
   async function copy(text: string, what: string) {
-    await navigator.clipboard.writeText(text);
-    flash(what);
+    await navigator.clipboard.writeText(text).then(
+      () => flash(what),
+      () => (close(), (open = { address: what, kind: 'error', text: 'The clipboard is busy. Try again.' })),
+    );
   }
   // A secret key goes through the core: kept out of clipboard history, cleared after 30 seconds.
   async function copySecret(text: string) {
-    await engine.copyPrivate(text);
-    flash('secret', 4000);
+    askErr = '';
+    await engine.copyPrivate(text).then(() => flash('secret', 30_000), (e) => (askErr = String(e)));
   }
   function close() {
     clearTimeout(hideTimer);
     open = null;
-    pw = '';
-    askErr = '';
+    pw = askErr = copied = '';
+    askBusy = false;
+    turn++;
   }
   function ask(address: string, want: 'secret' | 'saved') {
     close();
@@ -152,13 +173,17 @@
     if (!pw || askBusy) return;
     askBusy = true;
     askErr = '';
+    const mine = turn;
     try {
       const text = want === 'saved' ? await engine.exportFile(address, pw) : await engine.secret(address, pw);
+      // Cancelled meanwhile: the key stays hidden. A file that was written is still told about.
+      if (mine !== turn && want !== 'saved') return;
       close();
       open = { address, kind: want === 'saved' ? 'saved' : 'secret', text };
       // A shown secret hides itself again after half a minute.
       if (want !== 'saved') hideTimer = window.setTimeout(close, 30000);
     } catch (e) {
+      if (mine !== turn) return;
       askErr = String(e);
     }
     askBusy = false;
@@ -167,7 +192,7 @@
     const backed = promised([address]);
     try {
       await engine.remove([address], pw, backed);
-      picked.delete(address);
+      pick([address], false);
       close();
       onChanged();
     } catch (e) {
@@ -194,12 +219,12 @@
         <span class="sum mono">{(all.length - toUpload.length).toLocaleString('en-US')} of {keys(all.length)} backed up</span>
         <span class="bulk">
           {#if toUpload.length && toUpload.length <= room}
-            <button class="btn sm pri" disabled={!!cloud.busy} onclick={() => upload(addrs(toUpload))}>
+            <button class="btn sm pri" disabled={!!cloud.busy} onclick={() => act('', () => upload(addrs(toUpload)))}>
               {#if cloud.busy === 'upload'}Backing up<span class="dots"></span>{:else}Back up {keys(toUpload.length)}{/if}
             </button>
           {/if}
           {#if toRestore.length}
-            <button class="btn sm" disabled={!!cloud.busy} onclick={() => restore(toRestore.map((e) => e.address), onChanged)}>
+            <button class="btn sm" disabled={!!cloud.busy} onclick={() => act('', () => restore(addrs(toRestore), onChanged))}>
               {#if cloud.busy === 'restore'}Restoring<span class="dots"></span>{:else}Restore {keys(toRestore.length)} to this PC{/if}
             </button>
           {/if}
@@ -219,8 +244,8 @@
         </div>
       {/if}
       {#if cloud.note}<div class="hint good">{cloud.note}</div>{/if}
-      {#if cloud.err}<div class="hint bad">{cloud.err}</div>{/if}
-      {#if cloud.autoErr}<div class="hint bad">{cloud.autoErr}</div>{/if}
+      {#if cloud.err && !acted && !picked.size}<div class="hint bad" role="alert">{cloud.err}</div>{/if}
+      {#if cloud.autoErr}<div class="hint bad" role="alert">{cloud.autoErr}</div>{/if}
     {:else if cloud.ended && !cloud.signedIn}
       <div class="cloud">
         <span class="label">VanityCloud</span>
@@ -254,16 +279,16 @@
         </select>
         <span class="picks">
           {#if filtered}<span class="count mono">{shown.length} of {all.length}</span>{/if}
-          <button class="pickall" disabled={!shown.length} onclick={() => shown.forEach((e) => picked.add(e.address))}
+          <button class="pickall" disabled={!shown.length} onclick={() => pick(addrs(shown), true)}
             >Pick {shown.length === all.length ? 'all' : 'all shown'}</button
           >
-          {#if picked.size}<button class="pickall" onclick={() => (picked.clear(), (bulkAsk = ''))}>Pick none</button>{/if}
+          {#if picked.size}<button class="pickall" onclick={pickNone}>Pick none</button>{/if}
         </span>
       </div>
     {/if}
     {#if filtered && shown.length === 0}<p class="none">No key matches{look.trim() ? ` "${look.trim()}"` : ''} with these filters.</p>{/if}
     <div class="list">
-      {#each shown as e (e.address)}
+      {#each shown.slice(0, rows) as e (e.address)}
         {@const mine = open?.address === e.address ? open : null}
         {@const onPc = here.has(e.address)}
         {@const inCloud = there.has(e.address)}
@@ -274,7 +299,7 @@
               class="pick"
               aria-label="Pick this key"
               checked={picked.has(e.address)}
-              onchange={(ev) => pick(e.address, ev.currentTarget.checked)}
+              onchange={(ev) => pick([e.address], ev.currentTarget.checked)}
             /><Addr address={e.address} prefixLen={e.prefixLen} suffixLen={e.suffixLen} />
           </div>
           <div class="m mono">
@@ -291,9 +316,9 @@
                 <button onclick={() => ask(e.address, 'saved')}>save key file</button>
                 <button onclick={() => (close(), (jupiter = e))}><img class="jup" src={jupLogo} alt="" />use in Jupiter Wallet</button>
               {:else}
-                <button disabled={!!cloud.busy} onclick={() => restore([e.address], onChanged)}>restore to this PC</button>
+                <button disabled={!!cloud.busy} onclick={() => act(e.address, () => restore([e.address], onChanged))}>restore to this PC</button>
               {/if}
-              {#if on && onPc && !inCloud && room}<button disabled={!!cloud.busy} onclick={() => upload([e.address])}>back up</button>{/if}
+              {#if on && onPc && !inCloud && room}<button disabled={!!cloud.busy} onclick={() => act(e.address, () => upload([e.address]))}>back up</button>{/if}
               {#if inCloud}
                 <button disabled={!!cloud.busy} onclick={() => (close(), (open = { address: e.address, kind: 'drop', text: '' }))}
                   >remove from VanityCloud</button
@@ -325,16 +350,18 @@
                 </button>
                 <button class="btn sm" onclick={close}>Cancel</button>
               </div>
-              {#if askErr}<div class="hint bad">{askErr}</div>{/if}
+              {#if askErr}<div class="hint bad" role="alert">{askErr}</div>{/if}
             </div>
           {:else if mine?.kind === 'secret'}
             <div class="box warn">
               <b>Anyone who sees this can take everything in this wallet.</b> In Phantom or Solflare, choose "Import private key" and paste it.
+              Your wallet's recovery phrase does not back up an imported key, so keep this vault or a VanityCloud copy too.
               <div class="secret mono">{mine.text}</div>
               <div class="row">
                 <button class="btn pri sm" onclick={() => copySecret(mine.text)}>{copied === 'secret' ? 'Copied. Clears in 30 s' : 'Copy secret key'}</button>
                 <button class="btn sm" onclick={close}>Hide</button>
               </div>
+              {#if askErr}<div class="hint bad" role="alert">{askErr}</div>{/if}
             </div>
           {:else if mine?.kind === 'saved'}
             <div class="box warn">
@@ -365,16 +392,20 @@
               {/if}
               <div class="row">
                 <input class="in pw" type="password" bind:value={pw} placeholder="Vault password" use:focus />
-                <button class="btn sm danger" disabled={!pw} onclick={() => { const p = pw; close(); drop([e.address], p); }}>{onPc ? 'Remove from VanityCloud' : 'Remove forever'}</button>
+                <button class="btn sm danger" disabled={!pw || !!cloud.busy} onclick={() => { const p = pw; close(); act(e.address, () => drop([e.address], p)); }}>{onPc ? 'Remove from VanityCloud' : 'Remove forever'}</button>
                 <button class="btn sm" onclick={close}>Keep it</button>
               </div>
             </div>
           {:else if mine?.kind === 'error'}
             <div class="box warn"><b>That didn't work.</b> {mine.text}</div>
           {/if}
+          {#if acted === e.address && cloud.err}<div class="hint bad" role="alert">{cloud.err}</div>{/if}
         </div>
       {/each}
     </div>
+    {#if shown.length > rows}
+      <button class="btn sm showmore" onclick={() => (rows += STEP)}>Show {Math.min(STEP, shown.length - rows)} more of {shown.length.toLocaleString('en-US')}</button>
+    {/if}
 
     {#if picked.size}
       {@const lostLocal = pLocal.filter((e) => !there.has(e.address)).length}
@@ -404,7 +435,7 @@
             {#if pLocal.length}
               <button class="btn sm danger" onclick={() => (bulkAsk = 'delete')}>Delete {pLocal.length.toLocaleString('en-US')} from this PC</button>
             {/if}
-            <button class="btn sm" onclick={() => (picked.clear(), (bulkAsk = ''))}>Cancel</button>
+            <button class="btn sm" onclick={pickNone}>Cancel</button>
           </span>
         </div>
         {#if pUpload.length > room}
@@ -440,18 +471,24 @@
             {/if}
             <div class="row">
               <input class="in pw" type="password" bind:value={bulkPw} placeholder="Vault password" use:focus />
-              <button class="btn sm danger" disabled={!bulkPw} onclick={() => bulk(pCloud, (a) => drop(a, bulkPw))}
+              <button class="btn sm danger" disabled={!bulkPw || !!cloud.busy} onclick={() => bulk(pCloud, (a) => drop(a, bulkPw))}
                 >{lostCloud ? 'Remove forever' : 'Remove from VanityCloud'}</button
               >
               <button class="btn sm" onclick={() => ((bulkAsk = ''), (bulkPw = ''))}>Keep them</button>
             </div>
           </div>
         {/if}
-        {#if bulkErr}<div class="hint bad">{bulkErr}</div>{/if}
+        {#if cloud.err && !acted}<div class="hint bad" role="alert">{cloud.err}</div>{/if}
+        {#if bulkErr}<div class="hint bad" role="alert">{bulkErr}</div>{/if}
       </div>
     {/if}
   {/if}
 
+  <div class="over">
+    <div class="label">Vault recovery key</div>
+    <p>Lost the one you wrote down, or someone else may have seen it? Make a new one, and the old one stops working.</p>
+    <button class="btn sm" onclick={() => (renewing = true)}>New recovery key</button>
+  </div>
   <div class="over">
     <div class="label">Start over</div>
     <p>Delete the vault on this PC, your VanityCloud account and everything the app remembers here.</p>
@@ -460,6 +497,7 @@
 </div>
 
 {#if jupiter}<JupiterGuide address={jupiter.address} prefixLen={jupiter.prefixLen} suffixLen={jupiter.suffixLen} onClose={() => (jupiter = null)} />{/if}
+{#if renewing}<NewRecovery kind="vault" onClose={() => (renewing = false)} />{/if}
 {#if wiping}<DeleteAll count={entries.length} onClose={() => (wiping = false)} onDone={onDeleted} />{/if}
 
 <style>
@@ -471,6 +509,11 @@
     align-items: center;
     gap: 12px;
     margin-top: 26px;
+    flex-wrap: wrap;
+    max-width: 920px;
+  }
+  .showmore {
+    margin-top: 18px;
   }
   .seg {
     display: flex;
@@ -491,10 +534,6 @@
   .seg button.on {
     background: rgba(255, 255, 255, 0.09);
     color: var(--text);
-  }
-  .sort {
-    flex-wrap: wrap;
-    max-width: 920px;
   }
   .look {
     height: 38px;

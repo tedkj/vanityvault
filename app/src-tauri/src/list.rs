@@ -32,9 +32,20 @@ struct Word {
     end: bool,
 }
 
+/// The words of one length still looked for at one end: how many, and their chances per key added
+/// together. Kept per length, so that ticking off a short word (one key in thousands) does not
+/// leave rounding errors bigger than the chance of a long one (one in 10^18).
+#[derive(Clone, Copy, Default)]
+struct Odds {
+    words: usize,
+    chance: f64,
+}
+
 pub struct Words {
     any_case: bool,
     words: Vec<Word>,
+    /// By word length: for the start, and for the end.
+    odds: Vec<[Odds; 2]>,
 }
 
 /// What an address did for the list.
@@ -44,6 +55,14 @@ pub struct Taken {
     pub end_len: usize,
     /// True when it is the first address for at least one word and end.
     pub fresh: bool,
+    /// The words it is the first address for, by number, at the start and at the end.
+    done: Vec<(usize, Side)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Side {
+    Start,
+    End,
 }
 
 /// The 6-bit code of a character. With any case, both forms of a letter get the same code.
@@ -76,6 +95,12 @@ fn mask(k: u32) -> u32 {
     }
 }
 
+/// The chance that one key's address has this word at this side.
+fn chance(text: &[u8], side: Side, any_case: bool) -> f64 {
+    let (start, end) = if side == Side::Start { (text.to_vec(), Vec::new()) } else { (Vec::new(), text.to_vec()) };
+    1.0 / Pattern { start, end, any_case }.mean_tries()
+}
+
 impl Words {
     /// Words separated by spaces, commas or new lines.
     pub fn parse(text: &str, any_case: bool) -> Result<Self, String> {
@@ -95,7 +120,15 @@ impl Words {
         if words.len() > MAX_WORDS {
             return Err(format!("The hunt list can hold {MAX_WORDS} words; this one has {}.", words.len()));
         }
-        Ok(Self { any_case, words })
+        let mut odds = vec![[Odds::default(); 2]; pattern::MAX_LEN + 1];
+        for w in &words {
+            for side in [Side::Start, Side::End] {
+                let o = &mut odds[w.text.len()][side as usize];
+                o.words += 1;
+                o.chance += chance(&w.text, side, any_case);
+            }
+        }
+        Ok(Self { any_case, words, odds })
     }
 
     pub fn len(&self) -> usize {
@@ -109,14 +142,7 @@ impl Words {
 
     /// Average number of keys between finds, for the words still being looked for.
     pub fn mean_tries(&self) -> f64 {
-        let chance = |start: &[u8], end: &[u8]| {
-            1.0 / Pattern { start: start.to_vec(), end: end.to_vec(), any_case: self.any_case }.mean_tries()
-        };
-        let p: f64 = self
-            .words
-            .iter()
-            .map(|w| if w.start { chance(&w.text, &[]) } else { 0.0 } + if w.end { chance(&[], &w.text) } else { 0.0 })
-            .sum();
+        let p: f64 = self.odds.iter().flatten().filter(|o| o.words > 0).map(|o| o.chance).sum();
         if p > 0.0 {
             1.0 / p
         } else {
@@ -136,10 +162,10 @@ impl Words {
     /// Checks an address against every word by plain comparison and ticks off what it found.
     /// None means it fits no word at all.
     pub fn take(&mut self, addr: &[u8]) -> Option<Taken> {
-        let mut t = Taken { start_len: 0, end_len: 0, fresh: false };
+        let mut t = Taken { start_len: 0, end_len: 0, fresh: false, done: Vec::new() };
         let mut any = false;
         let same = |a: &[u8], b: &[u8]| if self.any_case { a.eq_ignore_ascii_case(b) } else { a == b };
-        for w in &mut self.words {
+        for (i, w) in self.words.iter_mut().enumerate() {
             let n = w.text.len();
             if addr.len() < n {
                 continue;
@@ -147,15 +173,38 @@ impl Words {
             if same(&addr[..n], &w.text) {
                 any = true;
                 t.start_len = t.start_len.max(n);
-                t.fresh |= std::mem::take(&mut w.start);
+                if std::mem::take(&mut w.start) {
+                    t.done.push((i, Side::Start));
+                }
             }
             if same(&addr[addr.len() - n..], &w.text) {
                 any = true;
                 t.end_len = t.end_len.max(n);
-                t.fresh |= std::mem::take(&mut w.end);
+                if std::mem::take(&mut w.end) {
+                    t.done.push((i, Side::End));
+                }
             }
         }
+        for &(i, side) in &t.done {
+            let text = &self.words[i].text;
+            let o = &mut self.odds[text.len()][side as usize];
+            o.words -= 1;
+            o.chance = (o.chance - chance(text, side, self.any_case)).max(0.0);
+        }
+        t.fresh = !t.done.is_empty();
         any.then_some(t)
+    }
+
+    /// Takes the words an address just ticked off out of the lookup table. Returns the places
+    /// that changed, for the graphics card's copy. Much quicker than a new `pack`, which sorts the
+    /// whole list again: that matters when it is a million words long.
+    pub fn strike(&self, taken: &Taken, table: &mut Packed) -> Vec<usize> {
+        let place = |&(i, side): &(usize, Side)| {
+            let codes: Vec<u32> = self.words[i].text.iter().map(|&c| code(c, self.any_case)).collect();
+            let e = if side == Side::Start { entry(codes.into_iter()) } else { entry(codes.into_iter().rev()) };
+            table.blank(side, e)
+        };
+        taken.done.iter().filter_map(place).collect()
     }
 
     /// The lookup table for the words still being looked for.
@@ -182,6 +231,7 @@ impl Words {
     }
 }
 
+#[derive(Clone)]
 pub struct Packed {
     pub data: Vec<u32>,
     pub starts: usize,
@@ -189,6 +239,28 @@ pub struct Packed {
 }
 
 impl Packed {
+    /// Makes one entry impossible to match, and returns where it stands in `data`. Its first five
+    /// characters keep their order, which the search depends on; behind them it asks for a
+    /// character code (63) that no address has.
+    fn blank(&mut self, side: Side, e: [u32; 4]) -> Option<usize> {
+        let (base, n) = if side == Side::Start { (ENTRIES, self.starts) } else { (ENTRIES + 4 * self.starts, self.ends) };
+        let code = e[0] & CODE;
+        let entries = &mut self.data[base..base + 4 * n];
+        let (mut lo, mut hi) = (0, n);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if entries[4 * mid] & CODE < code {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let at = (lo..n).take_while(|i| entries[4 * i] & CODE == code).find(|i| entries[4 * i..4 * i + 4] == e)?;
+        let new = if e[3] < 5 { [code | 0xFFF << 18, 0, 0, 4] } else { [e[0], 0x3FFF_FFFF, 0x3FFF_FFFF, ENTRY_CHARS as u32] };
+        entries[4 * at..4 * at + 4].copy_from_slice(&new);
+        Some(base + 4 * at)
+    }
+
     /// True when the address starts or ends with a word that is still being looked for.
     /// The same steps as `list_any` in grind.cl.
     pub fn hit(&self, addr: &[u8]) -> bool {
@@ -373,5 +445,51 @@ mod tests {
         let end = 58f64.powi(4);
         assert!(one.soon(end) > 0.63 && one.soon(end) < 0.75);
         assert_eq!(one.soon(0.0), 0.0);
+    }
+
+    /// A table with words struck out one by one must answer like a table packed afresh, for every
+    /// address, and must say exactly which places changed.
+    #[test]
+    fn striking_a_word_is_the_same_as_packing_again() {
+        let mut x = 7u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for any_case in [false, true] {
+            // Few letters, so words share starts, ends and whole prefixes.
+            let mut word = |n: usize| (0..n).map(|_| b"abAB"[(next() % 4) as usize] as char).collect::<String>();
+            let text = (0..300).map(|i| word(3 + i % (pattern::MAX_LEN - 2))).collect::<Vec<_>>().join(" ");
+            let mut words = Words::parse(&text, any_case).unwrap();
+            let mut table = words.pack();
+            let mut copy = table.data.clone();
+            let addresses: Vec<String> = (0..400).map(|_| word(44)).collect();
+            for a in &addresses {
+                let before = words.mean_tries();
+                let Some(taken) = words.take(a.as_bytes()) else { continue };
+                for at in words.strike(&taken, &mut table) {
+                    copy[at..at + 4].copy_from_slice(&table.data[at..at + 4]);
+                }
+                assert!(!taken.fresh || words.mean_tries() > before || words.done());
+                let packed = words.pack();
+                for b in &addresses {
+                    assert_eq!(table.hit(b.as_bytes()), packed.hit(b.as_bytes()), "{b} after {a}");
+                }
+            }
+            assert!(copy == table.data, "a change was not reported");
+        }
+    }
+
+    /// Ticking off short words must not spoil the odds of the long ones that are left.
+    #[test]
+    fn the_odds_follow_the_words_that_are_left() {
+        let mut words = Words::parse("abc xyz moon Wagmi12345", false).unwrap();
+        for a in ["abc11111111111111111111111111111111111111xyz", "xyz11111111111111111111111111111111111111abc", "moon111111111111111111111111111111111111moon"] {
+            assert!(words.take(a.as_bytes()).unwrap().fresh);
+        }
+        let alone = Words::parse("Wagmi12345", false).unwrap().mean_tries();
+        assert!((words.mean_tries() / alone - 1.0).abs() < 1e-9);
     }
 }

@@ -32,8 +32,8 @@ To double-check your download, run this in PowerShell. The hash should match the
 page, and the signature should say `Valid`:
 
 ```powershell
-Get-FileHash .\VanityVault_0.4.0_x64-setup.exe
-Get-AuthenticodeSignature .\VanityVault_0.4.0_x64-setup.exe | Format-List
+Get-FileHash .\VanityVault_0.4.1_x64-setup.exe
+Get-AuthenticodeSignature .\VanityVault_0.4.1_x64-setup.exe | Format-List
 ```
 
 ## How your keys stay safe
@@ -53,10 +53,14 @@ Get-AuthenticodeSignature .\VanityVault_0.4.0_x64-setup.exe | Format-List
   seeds from the card against the processor, and won't use a card that disagrees.
 - **Locked in a vault.** The vault is one encrypted file on your PC, opened with your vault password
   (Argon2id with 256 MiB of memory, then XChaCha20-Poly1305). Your vault recovery key, shown once,
-  is the only other way in. Neither is stored anywhere.
+  is the only other way in. Neither is stored anywhere. A lost recovery key can be replaced by a new
+  one, but only with the password.
 - **A key only leaves the vault on purpose.** Showing a secret key, copying it or saving it as a
   file asks for your vault password again, every time, and the vault locks itself after 15 minutes
-  without use. (A recovery key shown for the one and only time stays on screen until you say
+  without use. A copied secret is kept out of clipboard history and cleared after 30 seconds, or
+  when the app closes: it carries a random mark on the clipboard, so the app clears its own copy
+  and never something you copied since (`clip.rs`). A program that was already watching the
+  clipboard can still have read it. (A recovery key shown for the one and only time stays on screen until you say
   you have saved it.) That clock runs in the app's core, not in its window, which only reports clicks
   and key presses (`watch_idle` in `engine.rs`). A saved key file is plain text: from then on,
   keeping it safe is up to you.
@@ -78,8 +82,9 @@ Get-AuthenticodeSignature .\VanityVault_0.4.0_x64-setup.exe | Format-List
   PC, in plain text: the words of your hunt list, how the vault list is sorted, whether new finds
   are backed up by themselves, your graphics card's timing (`tune.json`: its name, driver and
   speeds) and the vault's save counter (`seen.json`, for the older-copy warning). No key and no
-  address is among them. The hunt list shows which words you looked for, which says nothing
-  about the addresses you found.
+  address is among them. The hunt list shows which words you looked for, which says
+  nothing about your keys, but your finds start or end with those words, so it is a hint about which
+  addresses may be yours.
 - **DLLs come from Windows only.** Windows normally looks for a DLL next to the exe first, so one
   planted beside the portable exe would run inside the app. The exe is linked to take the DLLs it
   names from System32 only, and tells Windows the same for anything loaded later. It also drops
@@ -93,6 +98,12 @@ Get-AuthenticodeSignature .\VanityVault_0.4.0_x64-setup.exe | Format-List
   file. The same goes for VanityCloud. If a password may have leaked together with the file or
   the account, make a new vault or a new account and move your funds to fresh keys. What the
   app does catch: an old password's wrap put back into the file shows as a changed file.
+- **A recovery key can be replaced.** If one is lost or seen by someone else, the Vault and the
+  Backup tab each make a new one, for the password that goes with it (`renew_recovery` in `vault.rs`
+  and `backup.rs`). The old one stops working on the vault file and the account as they are from
+  then on, with the same limit as above: a copy of the vault file from before still opens with it. If you
+  open the same vault file on more than one PC through a sync tool, close it on the others first:
+  a save from one that has not seen the change could bring the old recovery key back.
 - **The graphics driver sees the keys it makes.** The card and its driver handle every key of a
   batch, the one that matches included. That is true of any tool that hunts on a graphics card.
   The app wipes the batch's key and the matches from the card after each batch.
@@ -106,6 +117,13 @@ Get-AuthenticodeSignature .\VanityVault_0.4.0_x64-setup.exe | Format-List
   into the vault file, and the PC remembers the last counter in another folder. If a key is cut out
   of the file, or an older copy of the file comes back, the app says so when you open it. It warns
   and lets you decide; it can't stop someone who controls the PC.
+- **A file in the way is moved, not overwritten.** If another vault file turns up in place of the
+  open one, the app renames it to `vault.replaced-<time>.json` in the same folder when it saves,
+  locks or closes, and writes its own. If you have lost both the password and the recovery key, "Lost both? Start a new vault"
+  renames the old file to `vault.set-aside-<time>.json`. Neither is ever deleted, except by you.
+- **One damaged key doesn't lock up the rest.** If a part of the file can't be read, the app says so
+  and opens the keys that can. An unreadable key stays in the file, unused. (An unreadable find that
+  was still waiting for your unlock is not kept: the app says the file was changed.)
 - **Locking the vault signs the backup out.** The backup's session holds opened keys of its own,
   so every lock drops it. Automatic backup sends every key the backup lacks, older ones included, except those you
   removed from VanityCloud yourself on this PC with this version: they stay on this PC until you back them up by hand. With
@@ -118,8 +136,15 @@ Get-AuthenticodeSignature .\VanityVault_0.4.0_x64-setup.exe | Format-List
 - **The backup is as strong as its password.** The server keeps what it needs to check a sign-in,
   so whoever holds the server's data could try passwords against it, each try costing the full
   password step (Argon2id, 256 MiB). A long, unique VanityCloud password makes that hopeless; a
-  weak one does not. The app turns down passwords that are easy to guess, and it refuses a server
+  weak one does not. For the vault and for VanityCloud, the app takes only passwords that reach the
+  top score, 4 of 4, of the `zxcvbn` strength estimate, and it refuses a server
   that asks for a cheaper password step than its own (`MIN_KDF` in `backup.rs`).
+- **What the server does see.** Your username, how many boxes you have and when they were stored,
+  when you last signed in, and, as any server does, the address you connect from. To slow down
+  password guessing it counts tries per network under a keyed hash, and clears those counts within
+  two days of the last try. (The key to that hash is in the same database, so someone who took all
+  of it could work out which addresses had tried lately.) An account holds up to 1,000 keys, and one that nobody signs in to for 24 months is
+  deleted with everything in it.
 - **You see everything that's sent.** Before the app sends anything with your data in it, it shows
   you the exact message, byte for byte, and waits for you to click Send. Two requests carry no
   data, only your session pass, and are not shown: fetching your locked boxes and signing out.
@@ -139,8 +164,8 @@ Get-AuthenticodeSignature .\VanityVault_0.4.0_x64-setup.exe | Format-List
 
 Which build of the key program is fastest depends on the card. NVIDIA's compiler can be held to 128
 registers a thread: measured, that is 26% faster on an RTX 2060 SUPER and 4% on an RTX 5080. So the
-app doesn't guess. On a card it hasn't met, it builds that second version while the first hunt
-runs, proves it against the processor the same way as the first, lets the two take turns on real
+app doesn't guess. On an NVIDIA card it hasn't met, it builds that second version in the background from
+the moment the card is ready, proves it against the processor the same way as the first, lets the two take turns on real
 batches for about 20 seconds and keeps the faster. The answer is remembered per card, driver and
 app version in `tune.json` next to the vault file, and a new driver or card is timed again by
 itself. Both builds are the same source, `kernel/grind.cl`; only the compiler option differs.
@@ -157,6 +182,12 @@ itself. Both builds are the same source, `kernel/grind.cl`; only the compiler op
   can show honest expected speeds. No account, nothing about you, your vault or your keys, and the
   server doesn't store the sender's address. Like every request, you see the exact message before
   it goes. The server side is the `speed` call in `api/src/index.ts`.
+
+- **When the driver fails in the middle of a hunt,** the hunt carries on with the processor while the
+  app sets the card up again, with the same checks as at startup, and then moves back. After five
+  failures within an hour, or one report that isn't true, it leaves the card alone until the next
+  start (`on_card` in `engine.rs`).
+- **A running hunt keeps the PC from going to sleep.** The screen can still turn off.
 
 ## Start from a clean PC
 
@@ -188,8 +219,8 @@ You can check a download before you run anything. First, that GitHub built the u
 this code, with the [GitHub CLI](https://cli.github.com):
 
 ```sh
-gh attestation verify VanityVault_0.4.0_x64-setup_unsigned.exe --repo tedkj/vanityvault \
-  --signer-workflow tedkj/vanityvault/.github/workflows/build.yml --source-ref refs/tags/v0.4.0
+gh attestation verify VanityVault_0.4.1_x64-setup_unsigned.exe --repo tedkj/vanityvault \
+  --signer-workflow tedkj/vanityvault/.github/workflows/build.yml --source-ref refs/tags/v0.4.1
 ```
 
 Then, that the signed file is that same file with only a signature added. Windows can show that:
@@ -198,11 +229,11 @@ the signature, the header's checksum and the header entry that points to the sig
 PowerShell 7 doesn't have this command.
 
 ```powershell
-(Get-AppLockerFileInformation .\VanityVault_0.4.0_x64-setup_unsigned.exe).Hash
-(Get-AppLockerFileInformation .\VanityVault_0.4.0_x64-setup.exe).Hash
+(Get-AppLockerFileInformation .\VanityVault_0.4.1_x64-setup_unsigned.exe).Hash
+(Get-AppLockerFileInformation .\VanityVault_0.4.1_x64-setup.exe).Hash
 ```
 
-The same two steps work for the portable exe (against `VanityVault_0.4.0_unsigned.exe`), and
+The same two steps work for the portable exe (against `VanityVault_0.4.1_unsigned.exe`), and
 after installing, for `VanityVault.exe` and `uninstall.exe` in
 `%LOCALAPPDATA%\Programs\VanityVault`.
 
@@ -254,10 +285,12 @@ cd app/src-tauri
 cargo test --release                  # the vault, the backup, patterns and hunt lists
 cargo test --release -- --ignored     # the checks that need a graphics card
 cd ../../api
+npm ci
 node test/run.mjs                     # the server, against a throwaway database on your PC
 ```
 
-The tests write only inside `target/` and never open a real vault. GitHub runs the first and the
+The app's tests write only inside `target/`, and the server's only inside `api/.wrangler/`. None opens a real
+vault or touches your clipboard. GitHub runs the first and the
 last of these on every push to `main` and on every pull request (`test.yml`), and nothing is
 attested for a commit, and no installer built, unless that run is green (`build.yml` checks). GitHub's machines have
 no graphics card, so the card checks are run on a real one before each release.

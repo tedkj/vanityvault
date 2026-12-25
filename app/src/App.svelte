@@ -11,7 +11,10 @@
   import { cardModel } from './lib/format';
   import { engine, win, type About, type Entry, type EngineDetails, type Status } from './lib/engine';
   import { prefs } from './lib/prefs';
-  import { cloud, sync, load, reset } from './lib/cloud.svelte';
+  import Logo from './lib/Logo.svelte';
+  import SaveKey from './lib/SaveKey.svelte';
+  import { trap } from './lib/focus';
+  import { cloud, newKey, sync, load, reset } from './lib/cloud.svelte';
 
   type Tab = 'hunt' | 'vault' | 'backup' | 'faq' | 'about';
   let tab = $state<Tab>('hunt');
@@ -41,12 +44,18 @@
   // New finds go to VanityCloud by themselves when the user chose that and is signed in. Bursts
   // of hunt list finds are gathered into one upload (one Send window).
   let autoTimer = 0;
+  let autoRuns = false;
   function autoBackup() {
-    if (!cloud.signedIn || !prefs.autoBackup) return;
-    clearTimeout(autoTimer);
+    // One is already waiting and takes these finds along. It is not put off: a hunt that finds
+    // something every second would put it off for ever.
+    if (autoTimer || !cloud.signedIn || !prefs.autoBackup) return;
     autoTimer = window.setTimeout(async () => {
+      autoTimer = 0;
+      // The one before is still at the Send window: look again later.
+      if (autoRuns) return autoBackup();
       // Switched off, or signed out, in the second and a half since: nothing is sent.
       if (!cloud.signedIn || !prefs.autoBackup) return;
+      autoRuns = true;
       try {
         if (await engine.backupUploadNew()) await load();
         cloud.autoErr = '';
@@ -56,8 +65,20 @@
         await sync().catch(() => {});
         if (cloud.signedIn) await load().catch(() => {});
       }
+      autoRuns = false;
     }, 1500);
   }
+  // The sidebar's word on the backup: how many keys on this PC have no copy in VanityCloud.
+  const notBackedUp = $derived.by(() => {
+    if (!cloud.signedIn || !cloud.loaded) return 0;
+    const there = new Set(cloud.remote.map((e) => e.address));
+    return entries.filter((e) => !there.has(e.address)).length;
+  });
+  const backupWord = $derived(
+    !cloud.signedIn
+      ? cloud.ended ? 'sign in' : 'off'
+      : !cloud.loaded ? '...' : notBackedUp ? `${notBackedUp.toLocaleString('en-US')} PC only` : entries.length ? 'all in' : 'empty',
+  );
   const found = () => refresh().then(autoBackup);
   // Every lock signs the backup out, so finds made while the vault was locked were not uploaded.
   // Signing in again catches up, if the user chose automatic backup.
@@ -73,21 +94,20 @@
     });
     const offAbout = engine.onAbout((a) => (about = a));
     const offHit = engine.onHit(found);
-    // Hunt list finds can arrive in bursts, so the vault list is reloaded once they settle.
+    // Hunt list finds can arrive in bursts, so the vault list is reloaded a few times a second at most.
     let soon = 0;
-    const offFind = engine.onFind(() => (clearTimeout(soon), (soon = window.setTimeout(found, 300))));
+    const offFind = engine.onFind(() => (soon ||= window.setTimeout(() => ((soon = 0), found()), 300)));
     return () => (offAbout(), offHit(), offFind(), clearTimeout(soon), clearTimeout(autoTimer));
   });
 
   function opened() {
     status = 'open';
-    lockNote = huntErr = '';
+    lockNote = huntErr = writeErr = '';
     huntDone = false;
     sync().then(() => {
-      if (cloud.signedIn) load().catch((e) => (cloud.err = String(e)));
       // Every lock signs the backup out. With automatic backup on, new finds then stay on this
       // PC only: the Backup tab says "sign in", and signing in catches up.
-      else if (prefs.autoBackup && cloud.remembered) cloud.ended = cloud.remembered;
+      if (!cloud.signedIn && prefs.autoBackup && cloud.remembered) cloud.ended = cloud.remembered;
     });
     tab = 'hunt';
     refresh();
@@ -98,6 +118,11 @@
     reset();
     tab = 'hunt';
     status = 'none';
+  }
+  // The vault nobody could open was set aside: back to making a new one, saying where the old one is.
+  function setAside(path: string) {
+    deleted();
+    lockNote = `Your old vault file is safe: ${path}`;
   }
   // What the lock screen should say about the lock itself: a write that failed, a hunt that was stopped.
   let lockNote = $state('');
@@ -148,19 +173,40 @@
   // A hunt carries on when the vault locks, so the lock screen can say that one is running.
   let huntLive = $state(false);
   let huntErr = $state('');
+  // In the cold months a click on the card's name says what else it is good for.
+  let feet = $state(false);
+  let feetTimer = 0;
+  function warm() {
+    if (![10, 11, 0, 1, 2].includes(new Date().getMonth())) return;
+    feet = true;
+    clearTimeout(feetTimer);
+    feetTimer = window.setTimeout(() => (feet = false), 5000);
+  }
+  let writeErr = $state('');
   // A hunt found what it was after while the vault was locked: the lock screen says so.
   let huntDone = $state(false);
   $effect(() => {
     let last = 0;
+    let writeErrAt = 0;
     const offTick = engine.onTick((t) => {
       last = Date.now();
       huntLive = true;
-      if (t.vaultError) huntErr = t.vaultError;
+      // Said for ten seconds after the last failed write, and not after a later one worked.
+      if (t.vaultError) ((writeErr = t.vaultError), (writeErrAt = last));
+      else if (writeErr && last - writeErrAt > 10_000) writeErr = '';
     });
     const over = () => (huntLive = false);
     // A find that could not be put away is said on the lock screen too, where the hunt's own
     // screen is out of sight.
-    const unsaved = (h: { saved: boolean; error: string }) => !h.saved && (huntErr = h.error);
+    // One that is only waiting for its next chance is said like any failed write: for a while.
+    const unsaved = (h: { saved: boolean; waiting: boolean; error: string }) => {
+      if (h.waiting) {
+        ((writeErr = h.error), (writeErrAt = Date.now()));
+        // The hunt's last find has no ticks after it to clear this.
+        setTimeout(() => Date.now() - writeErrAt >= 10_000 && (writeErr = ''), 10_100);
+      }
+      else if (!h.saved) huntErr = h.error;
+    };
     const done = () => (over(), status !== 'open' && (huntDone = true));
     const offHit = engine.onHit((h) => (done(), unsaved(h)));
     const offFind = engine.onFind(unsaved);
@@ -175,17 +221,7 @@
 
 <div class="shell">
   <header data-tauri-drag-region>
-    <div class="logo" data-tauri-drag-region>
-      <svg viewBox="0 0 24 24" fill="none">
-        <defs>
-          <linearGradient id="lg" x1="0" x2="24" y1="0" y2="0" gradientUnits="userSpaceOnUse">
-            <stop stop-color="#9945ff" /><stop offset=".5" stop-color="#19d3f3" /><stop offset="1" stop-color="#14f195" />
-          </linearGradient>
-        </defs>
-        <path d="M2 5l5.5 14L13 5M11 5l5.5 14L22 5" stroke="url(#lg)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
-      </svg>
-      VanityVault
-    </div>
+    <Logo locked={status === 'locked'} />
     <div class="wc">
       <button aria-label="Minimize" onclick={win.minimize}><svg viewBox="0 0 10 10"><path d="M1 5h8" /></svg></button>
       <button aria-label="Maximize" onclick={win.toggleMaximize}><svg viewBox="0 0 10 10"><rect x="1.5" y="1.5" width="7" height="7" /></svg></button>
@@ -200,7 +236,7 @@
     <nav>
       <button class:on={tab === 'hunt'} onclick={() => (tab = 'hunt')}>Hunt</button>
       <button class:on={tab === 'vault'} onclick={() => (tab = 'vault')}>Vault <span>{entries.length || ''}</span></button>
-      <button class:on={tab === 'backup'} onclick={() => (tab = 'backup')}>Backup <span class:ended={!!cloud.ended}>{cloud.signedIn ? 'on' : cloud.ended ? 'sign in' : 'off'}</span></button>
+      <button class:on={tab === 'backup'} onclick={() => (tab = 'backup')}>Backup <span class:ended={!!cloud.ended || notBackedUp > 0}>{backupWord}</span></button>
       <button class:on={tab === 'faq'} onclick={() => (tab = 'faq')}>FAQ</button>
       <button class:on={tab === 'about'} onclick={() => (tab = 'about')}>About</button>
       <div class="eng">
@@ -210,7 +246,9 @@
         <div class="label">Engine</div>
         {#if about.card.state === 'ready'}
           <b>GPU{#if about.card.vendor}<span class="maker"> &middot; {MAKER[about.card.vendor]}</span>{/if}</b>
-          <div class="model" title={about.card.name}>{cardModel(about.card.name)}</div>
+          <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+          <div class="model" title={about.card.name} onclick={warm}>{cardModel(about.card.name)}</div>
+          {#if feet}<div class="soon">{huntLive ? "Currently also heating someone's feet. \u{1F9B6}" : "Idle, and someone's feet are getting cold. \u{1F9B6}"}</div>{/if}
         {:else}
           <b>CPU</b>
           {#if about.threads}<div>{about.threads} threads on this PC</div>{/if}
@@ -220,6 +258,9 @@
               One-time setup for your GPU, about 2&ndash;4 minutes. You can hunt right away: it starts on the CPU and moves to the GPU
               by itself when the shaders are done.
             </div>
+          {:else if about.card.state === 'restarting'}
+            <div class="busy-pulse shaders">Restarting the GPU</div>
+            <div class="soon">Its driver stopped answering. Hunts run on the CPU meanwhile and move back by themselves.</div>
           {:else}
             <div class="soon">No usable GPU found, so hunts run on the CPU.</div>
           {/if}
@@ -233,7 +274,7 @@
       <div class="pane" class:show={tab === 'hunt'}><Hunt {about} onOpenVault={() => (tab = 'vault')} /></div>
       {#if status === 'open'}
         {#if tab === 'vault'}<div class="pane show"><Vault {entries} onHunt={() => (tab = 'hunt')} onBackup={() => (tab = 'backup')} onChanged={refresh} onDeleted={deleted} /></div>{/if}
-        {#if tab === 'backup'}<div class="pane show"><Backup {entries} onOpenVault={() => (tab = 'vault')} /></div>{/if}
+        {#if tab === 'backup'}<div class="pane show"><Backup {entries} onOpenVault={() => (tab = 'vault')} onAuto={autoBackup} /></div>{/if}
         {#if tab === 'faq'}<div class="pane show"><Faq /></div>{/if}
         {#if tab === 'about'}<div class="pane show"><AboutScreen /></div>{/if}
       {/if}
@@ -243,20 +284,25 @@
   {/if}
   {#if status && status !== 'open'}
     <main class="full" bind:this={gateEl}>
-      {#key status}<Gate {status} hunting={huntLive} finished={huntDone} note={lockNote || huntErr} onOpen={opened} onStopHunt={() => engine.stop()} />{/key}
+      {#key status}<Gate {status} hunting={huntLive} finished={huntDone} note={lockNote || huntErr || writeErr} onAside={setAside} onOpen={opened} onStopHunt={() => engine.stop()} />{/key}
       <MoreBelow host={gateEl} />
     </main>
   {/if}
   {#if engineOpen}<EngineSheet onClose={() => (engineOpen = false)} onChanged={() => engine.engineDetails().then((d) => (details = d))} />{/if}
+{#if newKey.value}<SaveKey />{/if}
 {#if closeErr}
   <div class="veil closing">
-    <div class="sheet" role="alertdialog" aria-labelledby="closing-t">
+    <div class="sheet" role="alertdialog" aria-modal="true" use:trap aria-labelledby="closing-t">
       <h2 id="closing-t">VanityVault did not close</h2>
-      <p>Closing now would lose keys that are not in the vault file yet.</p>
-      <p class="why">{closeErr}</p>
+      {#if closeErr === 'key'}
+        <p>Your recovery key is still being made or on screen, and it is shown this one time only. Save it first, tick the box and press Continue. If you close now, you can make a new one later with your password.</p>
+      {:else}
+        <p>Closing now would lose keys that are not in the vault file yet.</p>
+        <p class="why">{closeErr}</p>
+      {/if}
       <div class="row">
         <button class="btn pri" onclick={() => (closeErr = '')}>Stay</button>
-        <button class="btn danger" onclick={() => engine.closeAnyway()}>Close anyway and lose them</button>
+        <button class="btn danger" onclick={() => engine.closeAnyway(closeErr)}>Close anyway and lose {closeErr === 'key' ? 'it' : 'them'}</button>
       </div>
     </div>
   </div>
@@ -278,19 +324,6 @@
     justify-content: space-between;
     border-bottom: 1px solid var(--line);
     padding-left: 16px;
-  }
-  .logo {
-    display: flex;
-    align-items: center;
-    gap: 9px;
-    font-weight: 600;
-    font-size: 13.5px;
-    letter-spacing: -0.02em;
-  }
-  .logo svg {
-    width: 17px;
-    height: 17px;
-    pointer-events: none;
   }
   .wc {
     display: flex;
@@ -362,8 +395,6 @@
     font-size: 12px;
     color: var(--mute);
     line-height: 1.7;
-  }
-  .eng {
     position: relative;
   }
   nav .eng button.more {
@@ -448,8 +479,8 @@
   }
   .closing {
     position: fixed;
-    inset: 0;
-    z-index: 50;
+    inset: 44px 0 0;
+    z-index: 110;
     display: grid;
     place-items: center;
     background: rgba(0, 0, 0, 0.6);

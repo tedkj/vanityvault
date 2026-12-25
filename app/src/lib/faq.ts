@@ -49,13 +49,13 @@ export const FAQ: Faq = [
         q: 'How long will my word take?',
         a: [
           'The app shows an estimate before you start. As a rough guide on a fast graphics card, a word at the end of the address takes seconds with 5 characters, minutes with 6, hours with 7 and over a week with 8.',
-          'The same word at the start usually takes about 17 times longer. Words that begin with a digit from 2 to 9 or a capital A to H are the exception: they are easier at the start. Turning on “ignore upper/lower case” speeds things up, but the result may come out mixed, like “MooN”.',
+          'The same word at the start usually takes about 17 times longer. Words that begin with a digit from 2 to 9 or a capital A to H are the exception: they are easier at the start. Turning on “Any case” speeds things up, but the result may come out mixed, like “MooN”.',
         ],
       },
       {
         q: 'Which letters or numbers can’t I use?',
         a: [
-          'Four: 0 (zero), O (capital o), I (capital i) and l (lowercase L). Solana addresses never contain them, and the app tells you if your word has one. With “ignore upper/lower case” on, those letters still work in your word: an l comes out as a capital L, and an o or i stays lowercase.',
+          'Four: 0 (zero), O (capital o), I (capital i) and l (lowercase L). Solana addresses never contain them, and the app tells you if your word has one. With “Any case” on, those letters still work in your word: an l comes out as a capital L, and an o or i stays lowercase.',
         ],
       },
       {
@@ -81,7 +81,7 @@ export const FAQ: Faq = [
         q: 'What do I need to write down?',
         a: [
           'For the vault: your vault password and vault recovery key. If you use VanityCloud, also your username, VanityCloud password and VanityCloud recovery key.',
-          'The app stores none of these, and nobody can reset them for you. Keep them somewhere safe, away from your PC.',
+          'The app stores none of these, and nobody can reset them for you. A lost recovery key is the one thing you can replace yourself, as long as you still know the password that goes with it. Keep them somewhere safe, away from your PC.',
         ],
       },
       {
@@ -94,7 +94,7 @@ export const FAQ: Faq = [
       {
         q: 'How do I use my new address in Phantom or Solflare?',
         a: [
-          'In the Vault, choose “show secret key”, copy it and use “import private key” in your wallet. The app keeps the copied key out of Windows clipboard history and clears it from the clipboard after 30 seconds.',
+          'In the Vault, choose “show secret key”, copy it and use “import private key” in your wallet. The app keeps the copied key out of Windows clipboard history and clears it from the clipboard after 30 seconds, unless you have copied something else since.',
           'Important: your wallet’s recovery phrase does not back up an imported key. Lose that device and the recovery phrase won’t bring this address back, so keep it in your vault or VanityCloud too.',
           'Anyone who sees this key can take everything in the address. Never paste it into a website or chat, never show it on a screen share and never give it to “support”.',
           'Developers: “save key file” puts a Solana keypair file in your Downloads folder. That file is a full copy of the key, so move it somewhere safe or delete it.',
@@ -104,6 +104,14 @@ export const FAQ: Faq = [
         q: 'I forgot my vault password. What now?',
         a: [
           'Use your vault recovery key to set a new vault password. The app doesn’t store either one, so nobody can reset it for you, not even the maker. If you lose both, the keys in the vault are gone for good. Copies in VanityCloud or in a wallet aren’t affected.',
+          'To carry on without them, choose “Lost both? Start a new vault” on the recovery screen. The old file is not deleted, only renamed.',
+        ],
+      },
+      {
+        q: 'I lost my recovery key, or someone saw it. What now?',
+        a: [
+          'Make a new one: at the bottom of the Vault for your vault recovery key, or under Account in the Backup tab for your VanityCloud recovery key. It takes the password that goes with it, and the old key stops working right away.',
+          'A copy of the vault file from before that still opens with the old key. If someone may have both the old key and such a copy, make a new vault and move your funds to fresh keys.',
         ],
       },
       {
@@ -124,7 +132,7 @@ export const FAQ: Faq = [
       {
         q: 'Can I get my keys on another PC?',
         a: [
-          'Yes, with VanityCloud, the free and optional online backup. Install VanityVault on the other PC, sign in with your VanityCloud username and VanityCloud password (or VanityCloud recovery key), and restore.',
+          'Yes, with VanityCloud, the free and optional online backup. Install VanityVault on the other PC, make a vault there, sign in under Backup with your VanityCloud username and VanityCloud password (or VanityCloud recovery key), and restore.',
           'New finds aren’t uploaded by themselves unless you turn on “Back up missing keys automatically” in the Backup tab, which sends every key the backup lacks, older ones included; otherwise, back up again after you find something. Your VanityCloud password and VanityCloud recovery key are separate from your vault password and vault recovery key, so one never opens the other.',
         ],
       },

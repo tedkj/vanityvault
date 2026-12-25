@@ -35,6 +35,30 @@
   const blades = [0, 1, 2, 3, 4, 5, 6].map((i) => (i * 360) / 7);
   const fingers = Array.from({ length: 14 }, (_, i) => 62 + i * 8);
   const lanes = [70, 102, 134, 166];
+
+  // Clicking a fan speeds it up, and it heats up with it: cyan, amber, red, then a tornado. Left
+  // alone it cools down again. The heat (0 to 1) drives the running CSS animation's own speed, so
+  // a fan never jumps. All show: it does nothing to the real card.
+  const FANS = [78, 170];
+  const funnel = Array.from({ length: 11 }, (_, i) => i);
+  let heat = $state([0, 0]);
+  const hottest = $derived(Math.max(heat[0], heat[1]));
+  const fans: SVGGElement[] = [];
+  let frame = 0;
+  let before = 0;
+  function blow(i: number) {
+    if (!gpu) return;
+    heat[i] = Math.min(1.15, heat[i] + 0.1);
+    if (!frame) ((before = performance.now()), (frame = requestAnimationFrame(cool)));
+  }
+  function cool(now: number) {
+    const dt = Math.min(0.1, (now - before) / 1000);
+    before = now;
+    heat = heat.map((h) => (h * Math.exp(-dt / 5) - dt * 0.012 > 0 ? h * Math.exp(-dt / 5) - dt * 0.012 : 0));
+    heat.forEach((h, i) => fans[i]?.getAnimations().forEach((a) => (a.playbackRate = 1 + 7 * Math.min(1, h) ** 1.4)));
+    frame = heat.some((h) => h > 0) ? requestAnimationFrame(cool) : 0;
+  }
+  $effect(() => () => cancelAnimationFrame(frame));
 </script>
 
 <div class="chips">
@@ -73,7 +97,7 @@
         {gpuChanged === 'driver' ? 'new driver: finding its fastest setting' : gpuChanged === 'card' ? 'new card: finding its fastest setting' : 'finding this card\u2019s fastest setting'}
       </div>
     {/if}
-    <div class="art">
+    <div class="art" class:windy={hottest > 0.55} class:shaking={hottest > 0.7} style:--shake="{Math.max(0, hottest - 0.7) * 5}px">
     {#if gpuVendor && !gpuBusy}<span class="maker {gpuVendor}">{MAKER[gpuVendor]}</span>{/if}
     {#if gpuBadge}<span class="badge">{gpuBadge}</span>{/if}
     <svg viewBox="0 0 240 140" aria-hidden="true">
@@ -84,16 +108,31 @@
       <rect class="pin" x="8" y="22" width="6" height="92" rx="2" />
       <rect class="body" x="18" y="28" width="212" height="76" rx="10" />
       {#each fingers as x}<rect class="pin" x={x} y="104" width="5" height="8" rx="1" />{/each}
-      {#each [78, 170] as cx}
-        <circle class="ring" {cx} cy="66" r="29" />
-        <g transform="translate({cx} 66)">
-          <g class="fan">
-            {#each blades as a}<path class="blade" transform="rotate({a})" d="M0 -5C9 -10 17 -18 8 -25C-1 -22 -4 -13 0 -5Z" />{/each}
+      {#each FANS as cx, i}
+        <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+        <g class="spinner" class:hot={heat[i] > 0} style="--h:{Math.min(1, heat[i])}; --amber:{Math.min(100, heat[i] * 220)}%; --red:{Math.max(0, Math.min(100, (heat[i] - 0.4) * 200))}%" onclick={() => blow(i)}>
+          <circle class="ring" {cx} cy="66" r="29" />
+          <g transform="translate({cx} 66)">
+            <g class="fan" bind:this={fans[i]}>
+              {#each blades as a}<path class="blade" transform="rotate({a})" d="M0 -5C9 -10 17 -18 8 -25C-1 -22 -4 -13 0 -5Z" />{/each}
+            </g>
+            <circle class="hub" r="5" />
           </g>
-          <circle class="hub" r="5" />
         </g>
       {/each}
       <text x="124" y="70">GPU</text>
+      <!-- The tornadoes, drawn last so they stand in front of the card. -->
+      {#each FANS as cx, i}
+        {#if heat[i] > 0.55}
+          <g class="tornado" transform="translate({cx} 66)" style:opacity={Math.min(1, (heat[i] - 0.55) * 3)}>
+            {#each funnel as k}
+              <g class="sway" style="--k:{k}">
+                <ellipse class="gust" pathLength="100" cy={-k * 9.5 * Math.min(1, heat[i])} rx={5 + k * 3.1} ry={(5 + k * 3.1) * 0.3} style="--k:{k}; --mix:{100 - k * 9}%" />
+              </g>
+            {/each}
+          </g>
+        {/if}
+      {/each}
     </svg>
     </div>
     <figcaption class:busy-pulse={gpuBusy} title={gpuNote}>{gpuNote}</figcaption>
@@ -287,6 +326,63 @@
   }
   .on .blade {
     fill: rgba(25, 211, 243, 0.55);
+  }
+  /* From the hunt's cyan through amber to red, by heat. */
+  .on .hot .blade {
+    fill: color-mix(in srgb, #ff4b3a var(--red), color-mix(in srgb, #ffb13d var(--amber), rgba(25, 211, 243, 0.55)));
+  }
+  .on .hot .ring {
+    stroke: color-mix(in srgb, #ff4b3a var(--red), color-mix(in srgb, #ffb13d var(--amber), rgba(255, 255, 255, 0.14)));
+    filter: drop-shadow(0 0 calc(var(--h) * 16px) rgba(255, 90, 50, 0.9));
+  }
+  .tornado {
+    pointer-events: none;
+  }
+  .gust {
+    fill: none;
+    stroke: color-mix(in srgb, #ff4b3a var(--mix), #ffd9a0);
+    stroke-width: 1.7;
+    stroke-linecap: round;
+    stroke-dasharray: 34 9 22 35;
+    opacity: 0.85;
+    animation: whirl calc(0.34s + var(--k) * 0.035s) linear infinite;
+  }
+  .sway {
+    animation: sway 1.3s ease-in-out infinite alternate;
+    animation-delay: calc(var(--k) * -0.16s);
+  }
+  @keyframes whirl {
+    to {
+      stroke-dashoffset: -100;
+    }
+  }
+  @keyframes sway {
+    from {
+      transform: translateX(calc(var(--k) * -0.9px));
+    }
+    to {
+      transform: translateX(calc(var(--k) * 0.9px));
+    }
+  }
+  /* The name tags duck while a tornado passes. */
+  .badge,
+  .maker {
+    transition: opacity 0.4s;
+  }
+  .windy .badge,
+  .windy .maker {
+    opacity: 0.12;
+  }
+  .shaking svg {
+    animation: shake 0.11s linear infinite;
+  }
+  @keyframes shake {
+    25% {
+      transform: translate(var(--shake), calc(var(--shake) * -0.6));
+    }
+    75% {
+      transform: translate(calc(var(--shake) * -1), calc(var(--shake) * 0.5));
+    }
   }
   .hub {
     fill: var(--ink3);

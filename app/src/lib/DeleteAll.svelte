@@ -4,7 +4,8 @@
   // then the online account goes (through the Send window), and only then the vault. If the online
   // step fails or is cancelled, nothing on this PC has been touched.
   import { engine, type BackupStatus } from './engine';
-  import { focus } from './focus';
+  import { sync } from './cloud.svelte';
+  import { focus, trap } from './focus';
 
   let { count, onClose, onDone }: { count: number; onClose: () => void; onDone: () => void } = $props();
 
@@ -40,6 +41,9 @@
       onDone();
     } catch (e) {
       err = String(e);
+      // The account may be gone already while the vault is still here: ask for what is left.
+      cloud = await engine.backupStatus().catch(() => cloud);
+      await sync().catch(() => {});
       busy = '';
     }
   }
@@ -49,7 +53,7 @@
 <svelte:window onkeydown={onKey} />
 
 <div class="veil">
-  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="wipe-t">
+  <div class="sheet" role="dialog" aria-modal="true" use:trap aria-labelledby="wipe-t">
     <div class="label bad">Delete everything</div>
     <h2 id="wipe-t">Delete everything and start over?</h2>
     <p>This deletes, for good:</p>
@@ -71,7 +75,7 @@
     {/if}
     <input class="in" bind:value={typed} placeholder="Type DELETE to confirm" spellcheck="false" autocomplete="off" />
 
-    {#if err}<div class="hint bad">{err}</div>{/if}
+    {#if err}<div class="hint bad" role="alert">{err}</div>{/if}
     <div class="row end">
       <button class="btn" disabled={!!busy} onclick={onClose}>Keep everything</button>
       <button class="btn danger" disabled={!ready} onclick={wipe}>

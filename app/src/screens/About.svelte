@@ -1,5 +1,6 @@
 <script lang="ts">
   import { appVersion, engine } from '../lib/engine';
+  import { calm } from '../lib/format';
 
   const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
   const WORDS = ['free', 'open', 'yours', 'Norway'];
@@ -23,6 +24,11 @@
   $effect(() => {
     let tick = 0;
     let hold = 0;
+    if (calm) {
+      locked = WORDS[0].length;
+      noise = Array.from({ length: LEN }, () => B58[(Math.random() * 58) | 0]).join('');
+      return;
+    }
     const id = setInterval(() => {
       let s = '';
       for (let i = 0; i < LEN; i++) s += B58[(Math.random() * 58) | 0];
@@ -85,7 +91,7 @@
     <button class="out" onclick={() => open('site')}>vanityvault.no</button>
     <button class="out" onclick={() => open('x')}>@tedkjo on X</button>
   </div>
-  {#if linkErr}<div class="hint bad">{linkErr}</div>{/if}
+  {#if linkErr}<div class="hint bad" role="alert">{linkErr}</div>{/if}
 </div>
 
 <style>

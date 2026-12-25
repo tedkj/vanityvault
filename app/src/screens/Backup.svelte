@@ -1,43 +1,33 @@
 <script lang="ts">
-  import { focus, focusIf } from '../lib/focus';
+  import { focus, focusIf, trap } from '../lib/focus';
   // The VanityCloud account. The keys themselves are backed up, restored and removed in the Vault.
   import { engine, type Entry, type Strength } from '../lib/engine';
-  import KeyCard from '../lib/KeyCard.svelte';
   import { prefs } from '../lib/prefs';
-  import { cloud, sync as syncCloud, load } from '../lib/cloud.svelte';
+  import NewRecovery from '../lib/NewRecovery.svelte';
+  import { cloud, newKey, sync as syncCloud, load } from '../lib/cloud.svelte';
 
-  let { entries, onOpenVault }: { entries: Entry[]; onOpenVault: () => void } = $props();
+  let { entries, onOpenVault, onAuto }: { entries: Entry[]; onOpenVault: () => void; onAuto: () => void } = $props();
   let auto = $state(prefs.autoBackup);
 
-  type Mode = 'intro' | 'create' | 'recovery' | 'signin' | 'forgot';
+  type Mode = 'intro' | 'create' | 'signin' | 'forgot';
 
   const signedIn = $derived(cloud.signedIn);
   const username = $derived(cloud.username);
   let mode = $state<Mode>('intro');
-  let panel = $state<'' | 'password' | 'delete'>('');
+  let panel = $state<'' | 'password' | 'recovery' | 'delete'>('');
 
   let name = $state('');
   let password = $state('');
   let confirm = $state('');
   let current = $state('');
   let recoveryIn = $state('');
-  let recoveryOut = $state('');
   // The vault password, asked whenever an account is tied to this vault or the tie is cut: a new
   // account, an account the vault does not remember yet, and forgetting the remembered one.
   let vaultPw = $state('');
-  // The VanityCloud recovery key is on screen and has not been saved yet. It is shown this once
-  // only, so the idle lock must not take the screen away: showing it counts as activity.
-  $effect(() => {
-    if (!recoveryOut) return;
-    engine.touch();
-    const id = setInterval(() => engine.touch(), 60_000);
-    return () => clearInterval(id);
-  });
   const tying = $derived(
     mode === 'create' || ((mode === 'signin' || mode === 'forgot') && (name.trim().toLowerCase() !== cloud.remembered || !cloud.marked)),
   );
   let agreed = $state(false);
-  let saved = $state(false);
   let strength = $state<Strength>({ score: 0, ok: false, hint: '' });
 
   // What is running right now ('' when idle), the last error and the last good news.
@@ -51,7 +41,7 @@
   const there = $derived(new Set(cloud.remote.map((e) => e.address)));
   const pcOnly = $derived(entries.filter((e) => !there.has(e.address)).length);
   const cloudOnly = $derived(cloud.remote.filter((e) => !here.has(e.address)).length);
-  const words = ['Too easy to guess', 'Too easy to guess', 'Still weak', 'Good', 'Strong'];
+  const words = ['Too easy to guess', 'Too easy to guess', 'Weak', 'Almost there', 'Strong'];
   const keys = (n: number) => `${n} ${n === 1 ? 'key' : 'keys'}`;
 
   $effect(() => {
@@ -129,20 +119,25 @@
 
   const create = () =>
     run('form', async () => {
-      recoveryOut = await engine.backupRegister(name, password, vaultPw);
-      password = confirm = vaultPw = '';
-      saved = false;
-      mode = 'recovery';
+      const username = name.trim().toLowerCase();
+      // Handed straight to its own full-window step (SaveKey), which stays whatever this screen does.
+      newKey.value = await engine.backupRegister(name, password, vaultPw);
+      newKey.username = username;
+      await entered();
     });
   const enter = () =>
     run('form', async () => {
-      await (mode === 'forgot' ? engine.backupRecover(name, recoveryIn, password, vaultPw) : engine.backupLogin(name, password, vaultPw));
+      if (mode === 'forgot') await engine.backupRecover(name, recoveryIn, password, vaultPw);
+      else {
+        const username = name.trim().toLowerCase();
+        const unshown = await engine.backupLogin(name, password, vaultPw);
+        if (unshown) ((newKey.username = username), (newKey.value = unshown));
+      }
       await entered();
     });
   async function entered() {
     // Synced first, so a session that had ended is cleared before the screen leaves sign-in.
     await sync();
-    recoveryOut = '';
     mode = 'intro';
     clear();
     await load();
@@ -157,6 +152,8 @@
     run('form', async () => {
       await engine.backupDeleteAccount(current);
       clear();
+      // On purpose, so not a session that ended: that would lead to the sign-in form.
+      cloud.signedIn = false;
       await sync();
       cloud.ended = '';
       note = 'The backup account and everything in it has been deleted from the VanityCloud server.';
@@ -164,6 +161,7 @@
   const signOut = () =>
     run('out', async () => {
       await engine.backupLogout();
+      cloud.signedIn = false;
       await sync();
       cloud.ended = '';
     });
@@ -193,24 +191,12 @@
       work well, for example four random words.{/if}
   </div>
   <input class="in" type="password" bind:value={confirm} placeholder="Type it again" />
-  {#if confirm && confirm !== password}<div class="hint bad">The two don't match yet.</div>{/if}
+  {#if confirm && confirm !== password}<div class="hint bad" role="alert">The two don't match yet.</div>{/if}
 {/snippet}
 
 <div class="screen">
   {#if signedIn === null}
     <div class="label">Backup</div>
-  {:else if mode === 'recovery'}
-    <div class="form">
-      <div class="label">Backup &middot; step 2 of 2</div>
-      <h1>Your VanityCloud recovery <em class="s grad">key.</em></h1>
-      <p class="lead">
-        If you forget your VanityCloud password, this is the only other way in. It's not the same as your vault recovery key. It's shown this one
-        time only, so print it or write it down.
-      </p>
-      <KeyCard kind="cloud" value={recoveryOut} username={name.trim().toLowerCase()} />
-      <label class="tick"><input type="checkbox" bind:checked={saved} /> I have saved my VanityCloud recovery key</label>
-      <button class="btn pri" disabled={!saved || !!busy} onclick={() => run('form', entered)}>Continue</button>
-    </div>
   {:else if !signedIn && mode === 'intro'}
     <div class="label">Backup &middot; optional &middot; free</div>
     <h1>A backup <em class="s">we</em> can't open.</h1>
@@ -264,7 +250,7 @@
       <p>Each time the app sends data to the VanityCloud server, a window first shows you the exact message, byte for byte. Nothing leaves this PC until you click Send. Only fetching your locked boxes and signing out skip it: they send no data, just your session pass.</p>
     </div>
     {#if note}<div class="hint good">{note}</div>{/if}
-    {#if err}<div class="hint bad">{err}</div>{/if}
+    {#if err}<div class="hint bad" role="alert">{err}</div>{/if}
     {#if cloud.remembered}
       <div class="row top">
         <button class="btn pri" onclick={() => go('signin')}>Sign in as {cloud.remembered}</button>
@@ -328,7 +314,7 @@
         </label>
       {/if}
 
-      {#if err}<div class="hint bad">{err}</div>{/if}
+      {#if err}<div class="hint bad" role="alert">{err}</div>{/if}
 
       {#if mode === 'create'}
         <button class="btn pri" disabled={!name.trim() || !fresh || !agreed || !vaultPw || !!busy} onclick={create}>
@@ -373,10 +359,10 @@
       {/if}
     </div>
     {#if note}<div class="hint good">{note}</div>{/if}
-    {#if err}<div class="hint bad">{err}</div>{/if}
-    {#if cloud.autoErr}<div class="hint bad">{cloud.autoErr}</div>{/if}
+    {#if err}<div class="hint bad" role="alert">{err}</div>{/if}
+    {#if cloud.autoErr}<div class="hint bad" role="alert">{cloud.autoErr}</div>{/if}
     <label class="tick auto">
-      <input type="checkbox" checked={auto} onchange={(e) => (prefs.autoBackup = auto = e.currentTarget.checked)} />
+      <input type="checkbox" checked={auto} onchange={(e) => ((prefs.autoBackup = auto = e.currentTarget.checked), auto && onAuto())} />
       <span>Back up missing keys automatically <em>Every key in the vault that VanityCloud lacks, older ones included, but not keys you removed from VanityCloud here. Each upload still shows the Send window first, unless you've chosen to stop showing it.</em></span>
     </label>
     {#if cloud.unreadable}
@@ -390,6 +376,7 @@
       <div class="label">Account</div>
       <div class="row">
         <button class="btn sm" onclick={() => open('password')}>Change password</button>
+        <button class="btn sm" onclick={() => open('recovery')}>New recovery key</button>
         <button class="btn sm" disabled={!!busy} onclick={signOut}>Sign out</button>
         <button class="btn sm danger" onclick={() => open('delete')}>Delete account</button>
       </div>
@@ -406,9 +393,10 @@
   {/if}
 </div>
 
+{#if panel === 'recovery'}<NewRecovery kind="cloud" {username} onClose={() => (open(''), sync())} />{/if}
 {#if panel === 'delete'}
   <div class="veil">
-    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="del-t">
+    <div class="sheet" role="dialog" aria-modal="true" use:trap aria-labelledby="del-t">
       <div class="label bad">Delete backup account</div>
       <h2 id="del-t">Delete your VanityCloud backup?</h2>
       <p>
@@ -422,7 +410,7 @@
         </div>
       {/if}
       <input class="in" type="password" bind:value={current} placeholder="VanityCloud password" use:focus onkeydown={onEnter(deleteAccount, !!current && !busy)} />
-      {#if err}<div class="hint bad">{err}</div>{/if}
+      {#if err}<div class="hint bad" role="alert">{err}</div>{/if}
       <div class="row end">
         <button class="btn" onclick={() => open('')}>Keep it</button>
         <button class="btn danger" disabled={!current || !!busy} onclick={deleteAccount}>

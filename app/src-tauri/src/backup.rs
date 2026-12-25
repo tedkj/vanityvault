@@ -251,9 +251,27 @@ struct Session {
     remote: Vec<Entry>,
 }
 
+/// A new account as this PC made it, before the server has confirmed it.
+struct Fresh {
+    username: String,
+    password: Zeroizing<String>,
+    account_id: String,
+    key: Secret,
+    recovery: Zeroizing<[u8; vault::RECOVERY_BYTES]>,
+    auth: Secret,
+    body: Value,
+}
+
 pub struct Backup {
     wire: Box<dyn Wire>,
     session: Option<Session>,
+    /// Accounts sent to the server without a clear answer. Each may exist, and only this PC knows
+    /// its recovery key, so it is kept until the account is entered (`register`, `login`), the
+    /// server has clearly said no, or the vault locks.
+    unconfirmed: Vec<Fresh>,
+    /// The account whose recovery key was being replaced when the server's answer got lost: until
+    /// another try works, the old key may be dead, and every failure says so.
+    doubt: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -314,7 +332,7 @@ fn strong(password: &str, username: &str) -> Result<(), String> {
 
 impl Backup {
     pub fn new(wire: Box<dyn Wire>) -> Self {
-        Self { wire, session: None }
+        Self { wire, session: None, unconfirmed: Vec::new(), doubt: None }
     }
 
     /// A card's measured speed, when the user chose to share it (see engine.rs). No account is
@@ -330,6 +348,7 @@ impl Backup {
     /// Forgets the session and every opened key, without telling the server.
     pub fn forget(&mut self) {
         self.session = None;
+        self.unconfirmed.clear();
     }
 
     /// A mark of the signed-in account's key: the same for every sign-in to one account, whatever
@@ -371,6 +390,8 @@ impl Backup {
 
     fn start(&mut self, username: String, account_id: String, key: Secret, answer: &Value) -> Result<(), String> {
         let token = Zeroizing::new(answer["token"].as_str().ok_or(BAD_ANSWER)?.to_string());
+        // In an account now, so nothing is left open. (`login` has read what it needs by here.)
+        self.unconfirmed.clear();
         self.session = Some(Session { username, account_id, token, key, remote: Vec::new() });
         Ok(())
     }
@@ -389,10 +410,68 @@ impl Backup {
     pub fn register(&mut self, username: &str, password: &str, kdf: Kdf) -> Result<String, String> {
         let username = clean_username(username)?;
         strong(password, &username)?;
+        let known = self.unconfirmed.iter().position(|f| f.username == username && *f.password == password);
+        let again = known.is_some();
+        let at = match known {
+            Some(at) => at,
+            None => {
+                self.unconfirmed.push(Self::fresh(username, password, kdf)?);
+                self.unconfirmed.len() - 1
+            }
+        };
+        let fresh = &self.unconfirmed[at];
+        let e = match self.wire.call("register", None, fresh.body.clone()) {
+            Ok(r) => return self.registered(at, &r),
+            Err(e) => e,
+        };
+        // On the first try, "don't send" and a plain no from the server mean there is no account.
+        if !again && (e.message == CANCELLED || (400..500).contains(&e.status)) {
+            self.unconfirmed.remove(at);
+            return Err(e.message);
+        }
+        // Anything else leaves it open: no answer, a server error, or "taken" for an account this
+        // PC tried to make before. Signing in to it tells. (Not after "don't send": that is no.)
+        if e.message != CANCELLED {
+            let body = json!({ "username": fresh.username, "auth_key": B64.encode(&fresh.auth[..]) });
+            match self.wire.call("login", None, body) {
+                Ok(r) if r["account_id"] == fresh.account_id.as_str() => return self.registered(at, &r),
+                // The name and password open another account: this one was never made.
+                Ok(_) => {
+                    self.unconfirmed.remove(at);
+                    return Err(e.message);
+                }
+                // The name is taken and this password doesn't open it: somebody else has it.
+                Err(l) if e.status == 409 && l.status == 401 => {
+                    self.unconfirmed.remove(at);
+                    return Err(e.message);
+                }
+                Err(_) => {}
+            }
+        }
+        Err(format!(
+            "{} Your account may have been made all the same. Try again with the same username and password before you lock the vault: if it was, you get in and its recovery key is shown.",
+            e.message
+        ))
+    }
+
+    /// The server has the account: signed in to it. Returns its recovery key, to be shown once.
+    fn registered(&mut self, at: usize, answer: &Value) -> Result<String, String> {
+        // Kept if the answer turns out to be no good.
+        let token = answer["token"].as_str().is_some();
+        if !token {
+            return Err(BAD_ANSWER.into());
+        }
+        let f = self.unconfirmed.swap_remove(at);
+        self.start(f.username, f.account_id, f.key, answer)?;
+        Ok(vault::recovery_text(&f.recovery))
+    }
+
+    /// Everything a new account needs, made on this PC.
+    fn fresh(username: String, password: &str, kdf: Kdf) -> Result<Fresh, String> {
         let account_id = hex(&random::<16>());
         let salt = random::<16>();
         let (auth, kek) = password_keys(password, &salt, kdf)?;
-        let key: Secret = Zeroizing::new(random::<32>());
+        let key = Secret::random();
         let recovery = Zeroizing::new(random::<{ vault::RECOVERY_BYTES }>());
         let (recovery_auth, recovery_kek) = recovery_keys(&recovery[..]);
         let body = json!({
@@ -405,12 +484,12 @@ impl Backup {
             "recovery_auth": B64.encode(&recovery_auth[..]),
             "wrapped_key_recovery": sealed_json(&seal(&recovery_kek, &aad(&account_id, "key/recovery"), &key[..])),
         });
-        let r = self.open_call("register", body)?;
-        self.start(username, account_id, key, &r)?;
-        Ok(vault::recovery_text(&recovery))
+        Ok(Fresh { username, password: Zeroizing::new(password.to_string()), account_id, key, recovery, auth, body })
     }
 
-    pub fn login(&mut self, username: &str, password: &str) -> Result<(), String> {
+    /// Returns the account's recovery key when it was made on this PC a moment ago and the key has
+    /// not been shown, because the answer to `register` was lost.
+    pub fn login(&mut self, username: &str, password: &str) -> Result<Option<String>, String> {
         let username = clean_username(username)?;
         let (salt, kdf) = self.prelogin(&username)?;
         let (auth, kek) = password_keys(password, &salt, kdf)?;
@@ -420,7 +499,9 @@ impl Backup {
             .and_then(|w| unseal(&kek, &aad(&account_id, "key/password"), &w))
             .and_then(|k| vault::to_secret(&k))
             .ok_or("The VanityCloud server sent a key that this password does not open.")?;
-        self.start(username, account_id, key, &r)
+        let unshown = self.unconfirmed.iter().find(|f| f.account_id == account_id).map(|f| vault::recovery_text(&f.recovery));
+        self.start(username, account_id, key, &r)?;
+        Ok(unshown)
     }
 
     /// Signs in with the recovery key and sets a new password. The recovery key stays valid.
@@ -481,6 +562,48 @@ impl Backup {
             s.token = token;
         }
         Ok(())
+    }
+
+    /// Makes a new recovery key for the account and returns it, to be shown once. The old one stops
+    /// working. If the server's answer is lost, neither key can be counted on until another try
+    /// works (`doubt`), and every error until then says that.
+    pub fn renew_recovery(&mut self, password: &str) -> Result<String, String> {
+        let made = self.try_renew(password);
+        let account = self.session.as_ref().map(|s| &s.account_id);
+        match made {
+            Ok(recovery) => {
+                self.doubt = None;
+                Ok(recovery)
+            }
+            Err(e) if self.doubt.is_some() && (account.is_none() || account == self.doubt.as_ref()) => {
+                Err(format!("{e} Your old recovery key may have stopped working all the same. Make a new one before you count on it."))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn try_renew(&mut self, password: &str) -> Result<String, String> {
+        let proof = self.prove(password)?;
+        let s = self.session.as_ref().ok_or("Sign in to your backup first.")?;
+        let recovery = Zeroizing::new(random::<{ vault::RECOVERY_BYTES }>());
+        let (auth, kek) = recovery_keys(&recovery[..]);
+        let body = json!({
+            "auth_key": proof,
+            "recovery_auth": B64.encode(&auth[..]),
+            "wrapped_key_recovery": sealed_json(&seal(&kek, &aad(&s.account_id, "key/recovery"), &s.key[..])),
+        });
+        match self.wire.call("recovery", Some(&s.token), body) {
+            Ok(_) => Ok(vault::recovery_text(&recovery)),
+            Err(e) => {
+                if e.message != CANCELLED && (e.status == 0 || e.status >= 500) {
+                    self.doubt = Some(s.account_id.clone());
+                }
+                if e.status == 401 {
+                    self.session = None;
+                }
+                Err(e.message)
+            }
+        }
     }
 
     /// Deletes the account and everything in it from the server.
@@ -702,7 +825,7 @@ pub fn backup_register(
         return Err(format!("This vault already has a VanityCloud account: {known}. Sign in to it, or use its VanityCloud recovery key."));
     }
     owner(&vault, None, &vault_password)?;
-    let recovery = backup.held().register(&username, &password, vault::DEFAULT_KDF)?;
+    let recovery = crate::making_key(|| backup.held().register(&username, &password, vault::DEFAULT_KDF))?;
     remember(&backup, &vault);
     Ok(recovery)
 }
@@ -714,13 +837,13 @@ pub fn backup_login(
     username: String,
     password: String,
     vault_password: String,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let (password, vault_password) = (Zeroizing::new(password), Zeroizing::new(vault_password));
     owner(&vault, Some(&username), &vault_password)?;
-    backup.held().login(&username, &password)?;
+    let unshown = backup.held().login(&username, &password)?;
     same_account(&backup, &vault, &vault_password)?;
     remember(&backup, &vault);
-    Ok(())
+    Ok(unshown)
 }
 
 #[tauri::command(async)]
@@ -821,6 +944,13 @@ pub fn backup_password(backup: State<SharedBackup>, current: String, password: S
     backup.held().change_password(&current, &password, vault::DEFAULT_KDF)
 }
 
+/// A new VanityCloud recovery key in place of the old one. Takes the VanityCloud password.
+#[tauri::command(async)]
+pub fn backup_renew_recovery(backup: State<SharedBackup>, password: String) -> Result<String, String> {
+    let password = Zeroizing::new(password);
+    crate::making_key(|| backup.held().renew_recovery(&password))
+}
+
 #[tauri::command(async)]
 pub fn backup_delete_account(backup: State<SharedBackup>, vault: State<SharedVault>, password: String) -> Result<(), String> {
     let password = Zeroizing::new(password);
@@ -858,6 +988,10 @@ mod tests {
         tokens: u32,
         /// When set, prelogin answers with these settings whatever the account says.
         force_kdf: Option<Value>,
+        /// How many of the next answers get lost on their way back.
+        lose: u32,
+        /// While set, every call fails with this.
+        fail: Option<(u16, &'static str)>,
     }
     #[derive(Clone, Default)]
     struct Server(Arc<Mutex<Fake>>);
@@ -879,6 +1013,9 @@ mod tests {
             let mut guard = self.0.lock().unwrap();
             let f = &mut *guard;
             let fail = |status, message: &str| Err(WireError { status, message: message.into() });
+            if let Some((status, message)) = f.fail {
+                return fail(status, message);
+            }
             let who = token.and_then(|t| f.sessions.get(t).cloned());
             match path {
                 "prelogin" => {
@@ -895,7 +1032,15 @@ mod tests {
                     }
                     let id = b["account_id"].as_str().unwrap().to_string();
                     f.accounts.push(b);
+                    if f.lose > 0 {
+                        f.lose -= 1;
+                        return fail(0, "Could not reach the VanityCloud server.");
+                    }
                     return Ok(f.open(&id));
+                }
+                "login" if f.lose > 0 => {
+                    f.lose -= 1;
+                    return fail(0, "Could not reach the VanityCloud server.");
                 }
                 "login" => {
                     let Some(a) = f.by_name(&b["username"]).filter(|a| a["auth_key"] == b["auth_key"]).map(|a| a.clone()) else {
@@ -926,6 +1071,20 @@ mod tests {
             match path {
                 "logout" => {
                     f.sessions.remove(token.unwrap());
+                    Ok(json!({}))
+                }
+                "recovery" => {
+                    let a = f.accounts.iter_mut().find(|a| a["account_id"] == id.as_str()).unwrap();
+                    if a["auth_key"] != b["auth_key"] {
+                        return fail(403, "Wrong password.");
+                    }
+                    for name in ["recovery_auth", "wrapped_key_recovery"] {
+                        a[name] = b[name].clone();
+                    }
+                    if f.lose > 0 {
+                        f.lose -= 1;
+                        return fail(0, "No answer.");
+                    }
                     Ok(json!({}))
                 }
                 "password" | "account/delete" => {
@@ -970,7 +1129,7 @@ mod tests {
     }
 
     fn entry(seed_byte: u8) -> Entry {
-        let seed = Zeroizing::new([seed_byte; 32]);
+        let seed = Secret::of(&[seed_byte; 32]);
         let public = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
         let view = EntryView { address: bs58::encode(public).into_string(), prefix_len: 3, suffix_len: 0, tries: 42, at: 1_700_000_000_000 + seed_byte as u64 };
         Entry { view, seed }
@@ -986,16 +1145,16 @@ mod tests {
     }
 
     /// The whole journey through `wire`: used with the in-memory server and with a real one.
-    fn journey(make: &dyn Fn() -> Backup, name: &str) {
+    fn journey(make: &dyn Fn() -> Backup, name: &str, kdf: Kdf) {
         let mut b = make();
-        assert!(b.register(name, "password1", FAST).is_err());
-        assert!(b.register("x", PW, FAST).is_err());
-        assert!(b.register("tedkj", PW, FAST).unwrap_err().contains("6 to 32"));
-        assert!(b.register("someone@example.com", PW, FAST).unwrap_err().contains("email"));
-        let recovery = b.register(name, PW, FAST).unwrap();
+        assert!(b.register(name, "password1", kdf).is_err());
+        assert!(b.register("x", PW, kdf).is_err());
+        assert!(b.register("tedkj", PW, kdf).unwrap_err().contains("6 to 32"));
+        assert!(b.register("someone@example.com", PW, kdf).unwrap_err().contains("email"));
+        let recovery = b.register(name, PW, kdf).unwrap();
         assert_eq!(recovery.len(), 39);
         assert_eq!(b.username(), Some(name));
-        assert!(make().register(name, PW, FAST).unwrap_err().contains("taken"));
+        assert!(make().register(name, PW, kdf).unwrap_err().contains("taken"));
         assert_eq!(b.upload(entries(7)).unwrap(), 7);
         // Backing the same keys up again changes nothing.
         b.upload(entries(3)).unwrap();
@@ -1017,20 +1176,30 @@ mod tests {
         // Remove one, then change the password.
         b.remove(&[entry(2).view.address]).unwrap();
         assert_eq!(b.list().unwrap().entries.len(), 6);
-        assert!(b.change_password(PW2, PW2, FAST).unwrap_err().contains("Wrong password"));
-        assert!(b.change_password(PW, "abc", FAST).is_err());
-        b.change_password(PW, PW2, FAST).unwrap();
+        assert!(b.change_password(PW2, PW2, kdf).unwrap_err().contains("Wrong password"));
+        assert!(b.change_password(PW, "abc", kdf).is_err());
+        b.change_password(PW, PW2, kdf).unwrap();
         assert_eq!(b.list().unwrap().entries.len(), 6);
         assert!(make().login(name, PW).is_err());
 
         // Forgotten password: the recovery key sets a new one and the keys are still readable.
         let mut b = make();
-        assert!(b.recover(name, "AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA", PW, FAST).is_err());
-        assert!(b.recover(name, "nonsense", PW, FAST).is_err());
-        assert!(b.recover(name, &recovery, "abc", FAST).is_err());
-        b.recover(name, &recovery.to_lowercase().replace('-', " "), PW, FAST).unwrap();
+        assert!(b.recover(name, "AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA", PW, kdf).is_err());
+        assert!(b.recover(name, "nonsense", PW, kdf).is_err());
+        assert!(b.recover(name, &recovery, "abc", kdf).is_err());
+        b.recover(name, &recovery.to_lowercase().replace('-', " "), PW, kdf).unwrap();
         assert_eq!(b.list().unwrap().entries.len(), 6);
         assert!(make().login(name, PW2).is_err());
+
+        // A new recovery key takes the password, and the old one stops working. The session stays.
+        assert!(b.renew_recovery(PW2).unwrap_err().contains("Wrong password"));
+        let renewed = b.renew_recovery(PW).unwrap();
+        assert_eq!(b.list().unwrap().entries.len(), 6);
+        assert!(make().recover(name, &recovery, PW2, kdf).is_err());
+        make().recover(name, &renewed, PW2, kdf).unwrap();
+        let mut b = make();
+        b.recover(name, &renewed, PW, kdf).unwrap();
+        assert_eq!(b.list().unwrap().entries.len(), 6);
 
         // Deleting the account needs the password and leaves nothing behind.
         assert!(b.delete_account(PW2).unwrap_err().contains("Wrong password"));
@@ -1040,9 +1209,25 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_answer_to_a_new_recovery_key_says_so_and_a_second_try_settles_it() {
+        let server = Server::default();
+        let mut b = client(&server);
+        b.register("tester", PW, FAST).unwrap();
+        server.0.lock().unwrap().lose = 1;
+        assert!(b.renew_recovery(PW).unwrap_err().contains("may have stopped working"));
+        // Still said when the next try doesn't get that far, and not any more once one works.
+        server.0.lock().unwrap().fail = Some((0, CANCELLED));
+        assert!(b.renew_recovery(PW).unwrap_err().contains("may have stopped working"));
+        server.0.lock().unwrap().fail = None;
+        let recovery = b.renew_recovery(PW).unwrap();
+        assert!(!b.renew_recovery(PW2).unwrap_err().contains("may have stopped working"));
+        client(&server).recover("tester", &recovery, PW2, FAST).unwrap();
+    }
+
+    #[test]
     fn the_whole_journey() {
         let server = Server::default();
-        journey(&|| client(&server), "tester");
+        journey(&|| client(&server), "tester", FAST);
         let f = server.0.lock().unwrap();
         assert!(f.accounts.is_empty() && f.entries.is_empty());
     }
@@ -1116,6 +1301,46 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_answer_does_not_lose_the_recovery_key() {
+        for lose in [1, 2] {
+            let server = Server::default();
+            let mut b = client(&server);
+            server.0.lock().unwrap().lose = lose;
+            // One lost answer: the app signs in to the account it just made. Two: the user is
+            // asked to try again, and the second try finds the same account.
+            let recovery = b.register("tester", PW, FAST).or_else(|e| {
+                assert!(e.contains("Try again with the same username"), "{e}");
+                b.register("tester", PW, FAST)
+            });
+            b.upload(entries(2)).unwrap();
+            assert_eq!(server.0.lock().unwrap().accounts.len(), 1);
+            let mut other = client(&server);
+            other.recover("tester", &recovery.unwrap(), PW2, FAST).unwrap();
+            assert_eq!(other.list().unwrap().entries.len(), 2);
+        }
+        // The retry is called off, or the server stumbles, or the user signs in instead: the key
+        // is still there for the next one.
+        for sign_in in [false, true] {
+            let server = Server::default();
+            let mut b = client(&server);
+            server.0.lock().unwrap().lose = 2;
+            b.register("tester", PW, FAST).unwrap_err();
+            server.0.lock().unwrap().fail = Some((0, CANCELLED));
+            b.register("tester", PW, FAST).unwrap_err();
+            server.0.lock().unwrap().fail = Some((500, "Something went wrong."));
+            b.register("tester", PW, FAST).unwrap_err();
+            server.0.lock().unwrap().fail = None;
+            let recovery = if sign_in { b.login("tester", PW).unwrap().expect("the key was never shown") } else { b.register("tester", PW, FAST).unwrap() };
+            client(&server).recover("tester", &recovery, PW2, FAST).unwrap();
+            assert_eq!(b.login("tester", PW2).unwrap(), None);
+        }
+        // Somebody else's account under that name is still just taken.
+        let server = Server::default();
+        client(&server).register("tester", PW2, FAST).unwrap();
+        assert!(client(&server).register("tester", PW, FAST).unwrap_err().contains("taken"));
+    }
+
+    #[test]
     fn a_dead_session_signs_the_app_out() {
         let server = Server::default();
         let mut b = client(&server);
@@ -1133,7 +1358,7 @@ mod tests {
         // 450 distinct keys: the stand-in server refuses more than 200 per call.
         let many: Vec<Entry> = (0..450u32)
             .map(|i| {
-                let mut seed = Zeroizing::new([0u8; 32]);
+                let mut seed = Secret::of(&[0u8; 32]);
                 seed[..4].copy_from_slice(&i.to_le_bytes());
                 let address = bs58::encode(SigningKey::from_bytes(&seed).verifying_key().to_bytes()).into_string();
                 Entry { view: EntryView { address, prefix_len: 0, suffix_len: 3, tries: 1, at: i as u64 }, seed }
@@ -1158,7 +1383,8 @@ mod tests {
         };
         assert!(url.starts_with("http://127.0.0.1:") || url == API, "this test only talks to this PC or the real backup server");
         let name = format!("journey-{}", hex(&random::<4>()));
-        journey(&|| Backup::new(Box::new(Http::new(&url))), &name);
+        // The real server takes nothing cheaper than the settings the app uses.
+        journey(&|| Backup::new(Box::new(Http::new(&url))), &name, vault::DEFAULT_KDF);
     }
 
     /// Makes the public demo account on the real server, for the site's "what the server sees":
@@ -1174,7 +1400,7 @@ mod tests {
         }
         let (seed, address, tries) = (1u64..)
             .find_map(|n| {
-                let seed = Zeroizing::new(random::<32>());
+                let seed = Secret::random();
                 let a = bs58::encode(SigningKey::from_bytes(&seed).verifying_key().to_bytes()).into_string();
                 a.ends_with("vv").then_some((seed, a, n))
             })

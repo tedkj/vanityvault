@@ -59,7 +59,7 @@ function newAccount(name) {
     account_id: hexId(16),
     username: name,
     salt: b64(16),
-    kdf: { m_kib: 64, t: 1, p: 1 },
+    kdf: { m_kib: 262_144, t: 3, p: 1 },
     auth_key: b64(32),
     wrapped_key: wrappedKey(),
     recovery_auth: b64(32),
@@ -97,7 +97,7 @@ await check('register, and a taken username is refused', async () => {
   assert.equal((await call('register', { ...newAccount('ANNIKA') })).status, 409);
   assert.equal((await call('register', { ...newAccount('x') })).status, 400);
   assert.equal((await call('register', { ...newAccount('carlos'), auth_key: 'short' })).status, 400);
-  assert.equal((await call('register', { ...newAccount('carlos'), kdf: { m_kib: 1, t: 1, p: 1 } })).status, 400);
+  assert.equal((await call('register', { ...newAccount('carlos'), kdf: { m_kib: 65_536, t: 3, p: 1 } })).status, 400);
 });
 
 await check('prelogin: real salt for a real name, a stable made-up one otherwise', async () => {
@@ -156,7 +156,7 @@ await check('no token, a bad token and bad input are refused', async () => {
   assert.equal((await call('entries/list', {}, b64(32))).status, 401);
   assert.equal((await call('entries/put', { entries: [] }, annToken)).status, 400);
   assert.equal((await call('entries/put', { entries: [{ ...entry(), id: 'not-hex' }] }, annToken)).status, 400);
-  assert.equal((await call('entries/put', { entries: [{ ...entry(), ct: b64(900) }] }, annToken)).status, 400);
+  assert.equal((await call('entries/put', { entries: [{ ...entry(), ct: b64(301) }] }, annToken)).status, 400);
   assert.equal((await call('entries/put', { entries: Array.from({ length: 201 }, () => entry()) }, annToken)).status, 400);
   assert.equal((await call('entries/put', 'not json', annToken)).status, 400);
   assert.equal((await call('entries/put', '[1]', annToken)).status, 400);
@@ -188,7 +188,7 @@ await check('an account holds 1,000 keys; overwriting still works when full', as
 });
 
 await check('changing the password needs the old one and signs everyone else out', async () => {
-  const next = { salt: b64(16), kdf: { m_kib: 64, t: 1, p: 1 }, new_auth_key: b64(32), wrapped_key: wrappedKey() };
+  const next = { salt: b64(16), kdf: { m_kib: 262_144, t: 3, p: 1 }, new_auth_key: b64(32), wrapped_key: wrappedKey() };
   assert.equal((await call('password', { ...next, auth_key: b64(32) }, annToken)).status, 403);
   const other = (await call('login', { username: 'annika', auth_key: ann.auth_key })).token;
   const done = await call('password', { ...next, auth_key: ann.auth_key }, annToken);
@@ -209,7 +209,7 @@ await check('the recovery key sets a new password', async () => {
   const start = await call('recover/start', { username: 'annika', recovery_auth: ann.recovery_auth });
   assert.equal(start.account_id, ann.account_id);
   assert.deepEqual(start.wrapped_key_recovery, ann.wrapped_key_recovery);
-  const next = { salt: b64(16), kdf: { m_kib: 64, t: 1, p: 1 }, auth_key: b64(32), wrapped_key: wrappedKey() };
+  const next = { salt: b64(16), kdf: { m_kib: 262_144, t: 3, p: 1 }, auth_key: b64(32), wrapped_key: wrappedKey() };
   assert.equal((await call('recover/finish', { username: 'annika', recovery_auth: b64(32), ...next })).status, 401);
   const done = await call('recover/finish', { username: 'annika', recovery_auth: ann.recovery_auth, ...next });
   assert.equal(done.status, 200);
@@ -220,23 +220,87 @@ await check('the recovery key sets a new password', async () => {
   ann.auth_key = next.auth_key;
 });
 
+await check('a new recovery key takes the password and replaces the old one', async () => {
+  const liv = newAccount('liv.livsen');
+  const { token } = await call('register', liv);
+  const next = { recovery_auth: b64(32), wrapped_key_recovery: wrappedKey() };
+  assert.equal((await call('recovery', { ...next, auth_key: liv.auth_key })).status, 401);
+  assert.equal((await call('recovery', { ...next, auth_key: b64(32) }, token)).status, 403);
+  assert.equal((await call('recovery', { ...next, recovery_auth: 'x', auth_key: liv.auth_key }, token)).status, 400);
+  assert.equal((await call('recover/start', { username: 'liv.livsen', recovery_auth: liv.recovery_auth })).status, 200);
+  assert.equal((await call('recovery', { ...next, auth_key: liv.auth_key }, token)).status, 200);
+  assert.equal((await call('recover/start', { username: 'liv.livsen', recovery_auth: liv.recovery_auth })).status, 401);
+  const start = await call('recover/start', { username: 'liv.livsen', recovery_auth: next.recovery_auth });
+  assert.deepEqual(start.wrapped_key_recovery, next.wrapped_key_recovery);
+  assert.equal((await call('entries/list', {}, token)).status, 200);
+  assert.equal((await call('login', { username: 'liv.livsen', auth_key: liv.auth_key })).status, 200);
+});
+
 await check('logout ends the session', async () => {
   const t = (await call('login', { username: 'annika', auth_key: ann.auth_key })).token;
   assert.equal((await call('logout', {}, t)).status, 200);
   assert.equal((await call('entries/list', {}, t)).status, 401);
 });
 
-await check('five wrong tries lock the name, with or without an account behind it', async () => {
+await check('five wrong tries lock the sender out of the name, with or without an account behind it', async () => {
   for (const name of ['bob.bobsen', 'made-up-name']) {
     for (let i = 0; i < 5; i++) assert.equal((await call('login', { username: name, auth_key: b64(32) })).status, 401);
     const locked = await call('login', { username: name, auth_key: name === 'bob.bobsen' ? bob.auth_key : b64(32) });
     assert.equal(locked.status, 429);
     assert.match(locked.error, /Wait \d+ seconds/);
   }
-  // The recovery route is behind the same lock.
-  assert.equal((await call('recover/start', { username: 'bob.bobsen', recovery_auth: bob.recovery_auth })).status, 429);
+  // The recovery key is not behind that lock, not even for the sender who is locked out.
+  assert.equal((await call('recover/start', { username: 'bob.bobsen', recovery_auth: bob.recovery_auth })).status, 200);
+  // And the owner, on another network, does not notice any of it.
+  sender = '10.1.0.1';
+  assert.equal((await call('login', { username: 'bob.bobsen', auth_key: bob.auth_key })).status, 200);
   // A session that is already open keeps working.
   assert.equal((await call('entries/list', {}, bobToken)).status, 200);
+});
+
+await check('wrong passwords inside a session are counted too', async () => {
+  for (let i = 0; i < 5; i++) assert.equal((await call('account/delete', { auth_key: b64(32) }, bobToken)).status, 403);
+  assert.equal((await call('account/delete', { auth_key: bob.auth_key }, bobToken)).status, 429);
+  assert.equal((await call('entries/list', {}, bobToken)).status, 200);
+});
+
+await check('a sign-in with the old password does not survive a password change', async () => {
+  const eve = newAccount('eve.evensen');
+  let token = (await call('register', eve)).token;
+  for (let round = 0; round < 8; round++) {
+    sender = `10.2.0.${round}`;
+    const next = { salt: b64(16), kdf: eve.kdf, new_auth_key: b64(32), wrapped_key: wrappedKey() };
+    const login = () => call('login', { username: 'eve.evensen', auth_key: eve.auth_key });
+    const [a, b, change, c, d] = await Promise.all([login(), login(), call('password', { ...next, auth_key: eve.auth_key }, token), login(), login()]);
+    assert.equal(change.status, 200);
+    for (const old of [a, b, c, d]) if (old.token) assert.equal((await call('entries/list', {}, old.token)).status, 401);
+    token = change.token;
+    eve.auth_key = next.new_auth_key;
+  }
+});
+
+await check('of two password changes at once, exactly one happens', async () => {
+  const kim = newAccount('kim.kimsen');
+  const token = (await call('register', kim)).token;
+  const change = () => ({ salt: b64(16), kdf: kim.kdf, new_auth_key: b64(32), wrapped_key: wrappedKey(), auth_key: kim.auth_key });
+  const tries = [change(), change(), change()];
+  const done = await Promise.all(tries.map((t) => call('password', t, token)));
+  const won = done.findIndex((r) => r.status === 200);
+  assert.equal(done.filter((r) => r.status === 200).length, 1);
+  assert.deepEqual((await call('login', { username: 'kim.kimsen', auth_key: tries[won].new_auth_key })).wrapped_key, tries[won].wrapped_key);
+  assert.equal((await call('entries/list', {}, done[won].token)).status, 200);
+});
+
+await check('many uploads at once cannot overfill an account', async () => {
+  const token = (await call('register', newAccount('full.fullsen'))).token;
+  await Promise.all(Array.from({ length: 12 }, () => call('entries/put', { entries: Array.from({ length: 200 }, () => entry()) }, token)));
+  assert.equal((await call('entries/list', {}, token)).entries.length, 1000);
+});
+
+await check('one network makes at most 20 accounts a day', async () => {
+  const seen = [];
+  for (let i = 0; i < 22; i++) seen.push((await call('register', newAccount(`crowd-${i}-crowd`))).status);
+  assert.deepEqual(seen, [...Array(20).fill(200), 429, 429]);
 });
 
 await check('deleting the account needs the password and removes everything', async () => {
@@ -297,6 +361,32 @@ await check('one sender address gets 30 sign-in calls a minute', async () => {
   for (let i = 0; i < 34; i++) seen.push((await call('prelogin', { username: 'someone' })).status);
   assert.deepEqual(seen.slice(0, 30), Array(30).fill(200));
   assert.equal(seen[33], 429);
+});
+
+await check('guesses at one account from neighbouring IPv6 networks count together', async () => {
+  sender = '10.3.0.1';
+  const nils = newAccount('nils.nilsen');
+  assert.equal((await call('register', nils)).status, 200);
+  for (let i = 0; i < 5; i++) {
+    sender = `2001:db8:77:${i}::1`;
+    assert.equal((await call('login', { username: 'nils.nilsen', auth_key: b64(32) })).status, 401);
+  }
+  sender = '2001:db8:77:99::1';
+  assert.equal((await call('login', { username: 'nils.nilsen', auth_key: b64(32) })).status, 429);
+  sender = '2001:db8:78:0::1';
+  assert.equal((await call('login', { username: 'nils.nilsen', auth_key: nils.auth_key })).status, 200);
+});
+
+await check('addresses from one IPv6 network share that limit, and other networks do not', async () => {
+  const seen = [];
+  for (let i = 0; i < 34; i++) {
+    sender = i % 2 ? `2001:db8:0:7::${i.toString(16)}` : `2001:0db8:0:7:${i.toString(16)}:1:2:3`;
+    seen.push((await call('prelogin', { username: 'someone' })).status);
+  }
+  assert.equal(seen[29], 200);
+  assert.equal(seen[33], 429);
+  sender = '2001:db8:0:8::1';
+  assert.equal((await call('prelogin', { username: 'someone' })).status, 200);
 });
 
 console.log(`\n${passed} checks passed${process.exitCode ? ', SOME FAILED' : ''}`);

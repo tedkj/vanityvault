@@ -1,9 +1,10 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import { engine, type About, type Hit } from '../lib/engine';
-  import { big, wait, clock, cardModel } from '../lib/format';
+  import { big, wait, clock, cardModel, calm } from '../lib/format';
   import Addr from '../lib/Addr.svelte';
   import Chips from '../lib/Chips.svelte';
+  import { luck, EARTH } from '../lib/eggs';
   import { ping, type PingSound } from '../lib/ping';
 
   let { about, onOpenVault }: { about: About; onOpenVault: () => void } = $props();
@@ -27,6 +28,13 @@
   const SOON_SECONDS = 30;
   const FLOOD = 100;
   let saveErr = $state('');
+  let fileErr = $state('');
+  // The number of the hunt this screen is about. Late words from an earlier one are left alone.
+  let hunt = 0;
+  let starting: Promise<unknown> | null = null;
+  // Tries when the last list find came in: with only a list, the chance is about the next one.
+  let since = $state(0);
+  let picker = $state<HTMLInputElement>();
   let finds = $state<Hit[]>([]);
   let findCount = $state(0);
   // How many hunt list finds the vault could not take in this hunt.
@@ -40,7 +48,7 @@
   let peak = $state(0);
   let found = $state<Hit | null>(null);
   let noise = $state('');
-  let copied = $state(false);
+  let copied = $state('');
   let onGpu = $state(false);
 
   // The ping: a sound when something is found. It has to be switched on in each hunt, and it
@@ -95,21 +103,29 @@
     const e = end;
     const c = anyCase;
     const l = list;
-    keep(l);
+    // Not during a hunt: its own numbers move as words are found. Back here, they are worked out
+    // afresh for the next one.
+    if (phase !== 'idle') return;
     // Before the first hunt the speed is a guess: a graphics card, or the processor alone.
     // Read without watching, or every speed update of a running hunt would ask for a new estimate.
     const speed = untrack(() => lastRate || (about.card.state === 'ready' ? 5e7 : 1e6));
     if (!s && !e && !l.trim()) {
+      keep('');
       mean = words = listMean = soon = 0;
       err = '';
       return;
     }
     let live = true;
-    engine
-      .estimate(s, e, c, l, speed * SOON_SECONDS)
-      .then((m) => live && (({ mean, words, listMean, soon } = m), (err = '')))
-      .catch((x) => live && ((mean = words = listMean = soon = 0), (err = String(x))));
-    return () => (live = false);
+    const ask = () => {
+      keep(l);
+      engine
+        .estimate(s, e, c, l, speed * SOON_SECONDS)
+        .then((m) => live && (({ mean, words, listMean, soon } = m), (err = '')))
+        .catch((x) => live && ((mean = words = listMean = soon = 0), (err = String(x))));
+    };
+    // A long list takes a moment to read through: not once per letter typed.
+    const id = l.length > 5000 ? setTimeout(ask, 250) : void ask();
+    return () => ((live = false), clearTimeout(id));
   });
 
   // The list is only words, so it is remembered between sessions. No keys are ever stored this way.
@@ -130,16 +146,21 @@
     const file = input.files?.[0];
     input.value = '';
     if (!file) return;
-    if (file.size > 200_000) return void (err = 'That file is too big for a hunt list.');
+    if (file.size > 200_000) return void (fileErr = 'That file is too big for a hunt list. The list you had is still here.');
+    fileErr = '';
     list = await file.text();
   }
 
   $effect(() => {
+    let badAt = 0;
     const offTick = engine.onTick((t) => {
+      if (t.hunt !== hunt) return;
       tried = t.tried;
       elapsedMs = t.elapsedMs;
       onGpu = t.gpu;
-      saveErr = t.vaultError;
+      // Said for ten seconds after the last failed write, so it can be read.
+      if (t.vaultError) ((saveErr = t.vaultError), (badAt = Date.now()));
+      else if (saveErr && phase === 'running' && Date.now() - badAt > 10_000) saveErr = '';
       if (t.rate > 0) {
         rate = t.rate;
         lastRate = t.rate;
@@ -147,21 +168,26 @@
       }
     });
     const offHit = engine.onHit((h) => {
+      if (h.hunt !== hunt) return;
       found = h;
       phase = 'found';
       rang(Math.max(h.prefixLen, h.suffixLen), true);
     });
     const offFind = engine.onFind((h) => {
+      if (h.hunt !== hunt) return;
       finds = [h, ...finds].slice(0, 3);
       findCount = h.finds;
       // A find the vault could not take: said out loud, never counted as "in your vault".
-      if (!h.saved) lost += 1;
+      if (!h.saved && !h.waiting) lost += 1;
+      listMean = h.listMean;
+      since = Math.max(tried, h.tries);
       // Also when the find is safe but not in the file yet (a hunt under a locked vault whose
       // file was changed holds it until the unlock).
-      if (h.error) saveErr = h.error;
+      if (h.error) ((saveErr = h.waiting ? `A find is not in the vault file yet. The app holds on to it and tries again. ${h.error}` : h.error), (badAt = Date.now()));
       rang(Math.max(h.prefixLen, h.suffixLen));
     });
-    const offEnd = engine.onEnd((n) => {
+    const offEnd = engine.onEnd(({ hunt: id, finds: n }) => {
+      if (id !== hunt) return;
       note = lost
         ? `Every word on the hunt list was found at both ends: ${n} finds, of which ${lost} could not be saved.`
         : `Every word on the hunt list was found at both ends. ${n} finds are in your vault.`;
@@ -170,8 +196,8 @@
     });
     // Stopped somewhere else (the lock screen's "Stop the hunt", a lock that had to stop it):
     // this screen must not go on saying it runs.
-    const offOver = engine.onOver(() => {
-      if (phase !== 'running') return;
+    const offOver = engine.onOver((id) => {
+      if (id !== hunt || phase !== 'running') return;
       phase = 'idle';
       hush();
     });
@@ -182,20 +208,31 @@
   $effect(() => {
     if (phase !== 'running') return;
     const n = LEN - start.length - end.length;
-    const id = setInterval(() => {
+    const scramble = () => {
       let s = '';
       for (let i = 0; i < n; i++) s += B58[(Math.random() * 58) | 0];
       noise = s;
-    }, 45);
+    };
+    scramble();
+    if (calm) return;
+    const id = setInterval(scramble, 45);
     return () => clearInterval(id);
   });
 
   // With no main pattern the numbers describe the next hunt list find.
   const typical = $derived(mean || listMean);
-  const chance = $derived(typical ? 1 - Math.exp(-tried / typical) : 0);
+  const chance = $derived(typical ? 1 - Math.exp(-Math.max(0, mean ? tried : tried - since) / typical) : 0);
   const speed = $derived(
     rate >= 1e6 ? { v: (rate / 1e6).toFixed(rate >= 1e7 ? 1 : 2), u: 'million / second' } : { v: Math.round(rate / 1e3).toString(), u: 'thousand / second' },
   );
+  // Once per PC: the first hunt to try more keys than there are people.
+  let earth = $state(false);
+  $effect(() => {
+    if (phase !== 'running' || tried < EARTH || localStorage.getItem('vv.earth')) return;
+    localStorage.setItem('vv.earth', '1');
+    earth = true;
+    setTimeout(() => (earth = false), 30_000);
+  });
   // The speed bar: how close the current speed is to the best seen in this hunt.
   const SEGS = 60;
   const lit = $derived(peak ? Math.round((rate / peak) * SEGS) : 0);
@@ -203,36 +240,40 @@
 
   async function go() {
     if ((!start && !end && !words) || err) return;
+    // Cleared before the hunt starts: its first find can be here before `start` returns.
+    hunt = Date.now();
+    finds = [];
+    findCount = lost = tried = since = rate = elapsedMs = peak = 0;
+    note = saveErr = fileErr = '';
+    found = null;
+    hush();
+    pingOn = false;
+    lastPing = 0;
+    onGpu = about.card.state === 'ready';
+    phase = 'running';
     try {
-      ({ mean, words, listMean } = await engine.start(start, end, anyCase, list));
-      finds = [];
-      findCount = 0;
-      lost = 0;
-      note = '';
-      tried = 0;
-      rate = 0;
-      elapsedMs = 0;
-      peak = 0;
-      found = null;
-      hush();
-      pingOn = false;
-      lastPing = 0;
-      onGpu = about.card.state === 'ready';
-      phase = 'running';
+      const begun = engine.start(hunt, start, end, anyCase, list);
+      starting = begun;
+      const m = await begun;
+      ({ mean, words } = m);
+      if (!findCount) listMean = m.listMean;
     } catch (e) {
-      err = String(e);
+      phase = 'idle';
+      saveErr = String(e);
     }
   }
   async function stop() {
     hush();
+    // Stopping before the start has gone through would stop nothing, and then it would start.
+    await starting?.catch(() => {});
     await engine.stop();
-    phase = 'idle';
+    // It may have been found in the meantime: then that is on screen now.
+    if (phase === 'running') phase = 'idle';
   }
   async function copy() {
     if (!found) return;
-    await navigator.clipboard.writeText(found.address);
-    copied = true;
-    setTimeout(() => (copied = false), 1600);
+    copied = await navigator.clipboard.writeText(found.address).then(() => 'Copied', () => 'Could not copy, try again');
+    setTimeout(() => (copied = ''), 1600);
   }
   const enter = (e: KeyboardEvent) => e.key === 'Enter' && go();
 </script>
@@ -260,7 +301,7 @@
       </div>
     </div>
 
-    <div class="hint" class:err={!!err}>
+    <div class="hint" class:err={!!err} role="status">
       {#if err}
         {err}
       {:else if mean || words}
@@ -276,12 +317,13 @@
             <span class="flood">Heads up: about <b>{Math.round(soon).toLocaleString('en-US')}</b> of these will be found in the first half minute, and every find is a key in your vault.</span>
           {/if}
         {/if}
-      {:else if note}
-        {note}
       {:else}
         Letters and digits work, except 0, O, I and l. Solana addresses never contain those four.
       {/if}
     </div>
+
+    {#if note}<div class="hint" role="status">{note}</div>{/if}
+    {#if saveErr}<div class="hint err" role="alert">{saveErr}</div>{/if}
 
     <div class="list">
       <button class="more" onclick={() => (listOpen = !listOpen)}>
@@ -294,8 +336,10 @@
             One word per line, 3 to 10 characters, up to 5000 words. Every word is looked for at both the start and the end of the address. The
             first find for each goes into your vault and the hunt carries on.
           </span>
-          <label class="more">Load a text file<input type="file" accept=".txt,text/plain" hidden onchange={load} /></label>
+          <button class="more" onclick={() => picker?.click()}>Load a text file</button>
+          <input type="file" accept=".txt,text/plain" hidden bind:this={picker} onchange={load} />
         </div>
+        {#if fileErr}<div class="hint err" role="alert">{fileErr}</div>{/if}
       {/if}
     </div>
 
@@ -315,14 +359,14 @@
       <Chips
         cpu={!onGpu}
         gpu={onGpu}
-        gpuBusy={!onGpu && about.card.state === 'starting'}
+        gpuBusy={!onGpu && (about.card.state === 'starting' || about.card.state === 'restarting')}
         gpuTuning={onGpu && about.card.tuning}
         gpuVendor={onGpu ? about.card.vendor : ''}
         gpuChanged={about.card.changed}
         cpuVendor={/intel/i.test(about.cpu) ? 'intel' : /amd/i.test(about.cpu) ? 'amd' : ''}
         cpuNote={onGpu ? 'checks every find' : `${about.threads} threads working`}
         gpuBadge={onGpu && !about.card.tuning ? about.card.note : ''}
-        gpuNote={onGpu ? cardModel(about.card.name) : about.card.state === 'starting' ? 'compiling shaders' : 'not in use'}
+        gpuNote={onGpu ? cardModel(about.card.name) : about.card.state === 'starting' ? 'compiling shaders' : about.card.state === 'restarting' ? 'restarting' : 'not in use'}
       />
     </div>
     <div class="bar">
@@ -333,10 +377,11 @@
     <div class="stats">
       <div class="stat"><div class="label">Tried</div><b>{big(tried)}</b></div>
       <div class="stat"><div class="label">{mean ? 'Typical wait' : 'A list find every'}</div><b>{rate ? wait(typical / rate).replace('about ', '') : 'measuring'}</b></div>
-      <div class="stat"><div class="label">Chance so far</div><b>{Math.round(chance * 100)}%</b></div>
+      <div class="stat"><div class="label">Chance so far</div><b>{Math.min(99, Math.round(chance * 100))}%</b></div>
       <div class="stat"><div class="label">Time</div><b>{clock(elapsedMs)}</b></div>
     </div>
     <div class="prog"><i style:width="{chance * 100}%"></i></div>
+    {#if earth}<p class="earth">That's more keys than there are people on Earth.</p>{/if}
     <p class="fine">It is pure luck, so the bar is a chance, not a countdown. It can hit early or run past the end.</p>
     {#if saveErr}<p class="hint err">{saveErr}</p>{/if}
 
@@ -384,16 +429,20 @@
       <div class="meta mono">
         {#if found.saved}
           <span class="g">&#10003; checked a second time, then locked in your vault</span>
+        {:else if found.waiting}
+          <span class="bad">Not in the vault file yet. The app holds on to it and tries again, so leave it running. {found.error}</span>
         {:else}
           <span class="bad">Not saved: {found.error}</span>
         {/if}
         <span>{big(found.tries)} tries &middot; {clock(elapsedMs)}</span>
       </div>
     </div>
-    {#if found.finds}<p class="fine">Plus {found.finds} hunt list {found.finds === 1 ? 'find' : 'finds'}, also in your vault.</p>{/if}
+    {#if luck(found.tries, mean)}<p class="luck">{luck(found.tries, mean)}</p>{/if}
+    {#if found.finds}<p class="fine">Plus {found.finds} hunt list {found.finds === 1 ? 'find' : 'finds'}, {lost ? `of which ${lost} could not be saved` : 'also in your vault'}.</p>{/if}
+    {#if saveErr}<p class="hint err" role="alert">{saveErr}</p>{/if}
 
     <div class="row">
-      <button class="btn pri" onclick={copy}>{copied ? 'Copied' : 'Copy address'}</button>
+      <button class="btn pri" onclick={copy}>{copied || 'Copy address'}</button>
       <button class="btn" onclick={() => (phase = 'idle')}>Hunt again</button>
       <button class="btn" onclick={onOpenVault}>Open vault</button>
     </div>
@@ -689,6 +738,18 @@
     justify-content: space-between;
     gap: 20px;
     margin-top: 26px;
+  }
+  .luck {
+    margin-top: 18px;
+    font-family: var(--serif);
+    font-style: italic;
+    font-size: 21px;
+  }
+  .earth {
+    margin-top: 14px;
+    color: var(--green);
+    font-size: 14px;
+    animation: land 0.7s var(--ease);
   }
   .speed {
     font-size: clamp(60px, 8.4vw, 108px);

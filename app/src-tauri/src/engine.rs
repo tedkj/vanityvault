@@ -23,7 +23,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use zeroize::Zeroizing;
 
 use crate::backup::SharedBackup;
-use crate::gpu::{self, Gpu, Tuned};
+use crate::gpu::{self, Gpu, Trouble, Tuned};
 use crate::list::{Packed, Words};
 use crate::pattern::Pattern;
 use crate::vault::{self, Entry, EntryView, Opened, Strength, Vault};
@@ -34,13 +34,19 @@ pub type SharedVault = Arc<Mutex<Vault>>;
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Hit {
+    /// Which hunt found it: the number the window gave that hunt.
+    hunt: u64,
     #[serde(flatten)]
     entry: EntryView,
     /// False when the key could not be written to the vault file; `error` says why.
     saved: bool,
+    /// The key is not in the file yet but is held in memory, and is written at the next chance.
+    waiting: bool,
     error: String,
     /// Hunt list finds so far in this hunt.
     finds: u64,
+    /// Average tries between hunt list finds from here on: found words are not looked for again.
+    list_mean: f64,
 }
 
 /// What the UI shows before and during a hunt. A zero means that part is not in play.
@@ -77,15 +83,24 @@ fn estimate(pat: &Option<Pattern>, words: &Option<Words>, soon_tries: f64) -> Es
 }
 
 /// The hunt list while a hunt runs. `version` goes up whenever a word is ticked off, which tells
-/// the engines to pick up the new lookup table.
+/// the engines to pick up the changed lookup table.
 struct List {
-    state: Mutex<(Words, Arc<Packed>)>,
+    state: Mutex<Live>,
     version: AtomicU64,
+}
+
+struct Live {
+    words: Words,
+    table: Arc<Packed>,
+    /// Every place in the table that has changed since the hunt began, in order. `version` is
+    /// how many there are, so an engine that has seen some knows which ones are new to it.
+    changed: Vec<usize>,
 }
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Tick {
+    hunt: u64,
     tried: u64,
     rate: f64,
     elapsed_ms: u64,
@@ -96,7 +111,8 @@ struct Tick {
 }
 
 /// The graphics card as the UI sees it: "starting" while it is being set up and checked,
-/// "ready" when hunts will use it, "none" when this PC hunts on the processor.
+/// "restarting" while it is set up again after a driver error, "ready" when hunts will use it,
+/// "none" when this PC hunts on the processor.
 #[derive(Clone, Default, Serialize)]
 pub struct Card {
     state: &'static str,
@@ -166,6 +182,8 @@ pub struct Engine {
     card: Arc<Mutex<Card>>,
     /// The last click, key press or scroll the window reported.
     touched: Arc<Mutex<Instant>>,
+    /// When the card's driver failed lately (`give_up`).
+    failures: Arc<Mutex<Vec<Instant>>>,
     /// How many hunt threads are alive. A hunt that was told to stop is not over until this is
     /// zero: a thread may still be putting its last find away.
     busy: Arc<AtomicUsize>,
@@ -193,6 +211,47 @@ impl Drop for Working {
 
 /// The vault locks itself after this long without a click or a key press in the window.
 const IDLE: Duration = Duration::from_secs(15 * 60);
+
+/// A card whose driver fails is set up again after each of these waits, in seconds, until one try
+/// works: a reset or a driver update can take minutes.
+const REOPEN_AFTER: [u64; 6] = [5, 20, 60, 180, 600, 1800];
+/// A driver that fails this many times within an hour is not worth going back to.
+const MAX_FAILURES: usize = 5;
+
+/// Notes one more driver failure. True when it is one too many.
+fn give_up(failures: &mut Vec<Instant>, now: Instant) -> bool {
+    failures.retain(|t| now.duration_since(*t) < Duration::from_secs(3600));
+    failures.push(now);
+    failures.len() >= MAX_FAILURES
+}
+
+/// Opens the card, checks it and gives it the build it runs fastest. A driver that crashes
+/// instead of reporting an error must not take the app with it.
+fn open_card(app: &AppHandle) -> Result<(Gpu, Card), String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut g = Gpu::open()?;
+        // The card's fastest build is remembered next to the vault file.
+        if let Ok(path) = tune_file(app) {
+            g.tune(path);
+        }
+        let now = Card { state: "ready", name: g.name.clone(), note: g.note(), tuning: g.tuning(), driver: g.driver.clone(), vendor: g.vendor, changed: g.changed };
+        g.take_note();
+        Ok((g, now))
+    }))
+    .unwrap_or_else(|_| Err("the graphics driver crashed".into()))
+}
+
+/// Keeps the PC from going to sleep while a hunt runs. The screen may still turn off. Windows
+/// ties this to the thread that asks, so it ends with that thread whatever happens.
+fn stay_awake(on: bool) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED};
+        unsafe { SetThreadExecutionState(if on { ES_CONTINUOUS | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS }) };
+    }
+    #[cfg(not(windows))]
+    let _ = on;
+}
 
 fn lock_due(open: bool, idle: Duration) -> bool {
     open && idle >= IDLE
@@ -241,7 +300,7 @@ fn lock_all(app: &AppHandle) -> Result<(), String> {
 impl Default for Engine {
     fn default() -> Self {
         let card = Card { state: "starting", ..Card::default() };
-        Self { run: Mutex::default(), gpu: Arc::default(), card: Arc::new(Mutex::new(card)), touched: Arc::new(Mutex::new(Instant::now())), busy: Arc::default() }
+        Self { run: Mutex::default(), gpu: Arc::default(), card: Arc::new(Mutex::new(card)), touched: Arc::new(Mutex::new(Instant::now())), failures: Arc::default(), busy: Arc::default() }
     }
 }
 
@@ -313,16 +372,8 @@ impl Engine {
     pub fn warm_up(&self, app: AppHandle) {
         let (gpu, card) = (self.gpu.clone(), self.card.clone());
         std::thread::spawn(move || {
-            // A driver that crashes instead of reporting an error must not take the app with it.
-            let opened = std::panic::catch_unwind(Gpu::open).unwrap_or_else(|_| Err("the graphics driver crashed".into()));
-            let now = match opened {
-                Ok(mut g) => {
-                    // The card's fastest build is remembered next to the vault file.
-                    if let Ok(dir) = app.path().app_local_data_dir() {
-                        g.tune(dir.join("tune.json"));
-                    }
-                    let now = Card { state: "ready", name: g.name.clone(), note: g.note(), tuning: g.tuning(), driver: g.driver.clone(), vendor: g.vendor, changed: g.changed };
-                    g.take_note();
+            let now = match open_card(&app) {
+                Ok((g, now)) => {
                     *gpu.held() = Some(g);
                     now
                 }
@@ -361,10 +412,15 @@ fn now_ms() -> u64 {
 /// Everything the threads of one hunt share.
 #[derive(Clone)]
 struct Hunt {
+    /// The window's number for this hunt, sent back with everything the hunt reports.
+    id: u64,
     pat: Option<Arc<Pattern>>,
     list: Option<Arc<List>>,
     finds: Arc<AtomicU64>,
     run: Arc<AtomicBool>,
+    /// The main pattern's key has been found. Apart from `run`: a key that turns up in the last
+    /// batch after Stop is still the key the user was after, and is kept.
+    won: Arc<AtomicBool>,
     tried: Arc<AtomicU64>,
     on_gpu: Arc<AtomicBool>,
     vault: SharedVault,
@@ -383,13 +439,13 @@ impl Hunt {
     /// the hunt is stopped, and the window is told.
     fn go(&self, work: impl FnOnce(Hunt) + Send + 'static) {
         let (hunt, working) = (self.clone(), Working::new(&self.busy, &self.own));
-        let (run, tried, app) = (self.run.clone(), self.tried.clone(), self.app.clone());
+        let (id, run, tried, app) = (self.id, self.run.clone(), self.tried.clone(), self.app.clone());
         std::thread::spawn(move || {
             let _working = working;
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(hunt))).is_err() {
                 run.store(false, Ordering::SeqCst);
                 let vault_error = "The hunt stopped after an internal error. What it found before is safe.".to_string();
-                let _ = app.emit("hunt-tick", Tick { tried: tried.load(Ordering::Relaxed), rate: 0.0, elapsed_ms: 0, gpu: false, vault_error });
+                let _ = app.emit("hunt-tick", Tick { hunt: id, tried: tried.load(Ordering::Relaxed), rate: 0.0, elapsed_ms: 0, gpu: false, vault_error });
             }
         });
     }
@@ -406,24 +462,27 @@ impl Hunt {
         }
         if let Some(pat) = self.pat.as_ref().filter(|p| p.matches(&buf[..n])) {
             // The main pattern: the first key ends the hunt.
-            if self.run.swap(false, Ordering::SeqCst) {
+            if !self.won.swap(true, Ordering::SeqCst) {
+                self.run.store(false, Ordering::SeqCst);
                 self.keep("hunt-hit", address, seed, pat.start.len(), pat.end.len());
             }
             return true;
         }
         let Some(list) = &self.list else { return false };
         let mut state = list.state.held();
-        let Some(taken) = state.0.take(&buf[..n]) else { return false };
+        let Some(taken) = state.words.take(&buf[..n]) else { return false };
         if taken.fresh {
-            state.1 = Arc::new(state.0.pack());
-            list.version.fetch_add(1, Ordering::SeqCst);
-            let finished = self.pat.is_none() && state.0.done();
+            let live = &mut *state;
+            let places = live.words.strike(&taken, Arc::make_mut(&mut live.table));
+            live.changed.extend(places);
+            list.version.store(live.changed.len() as u64, Ordering::SeqCst);
+            let finished = self.pat.is_none() && live.words.done();
             drop(state);
             self.finds.fetch_add(1, Ordering::Relaxed);
             self.keep("hunt-find", address, seed, taken.start_len, taken.end_len);
             // Nothing left to look for.
             if finished && self.run.swap(false, Ordering::SeqCst) {
-                let _ = self.app.emit("hunt-end", self.finds.load(Ordering::Relaxed));
+                let _ = self.app.emit("hunt-end", json!({ "hunt": self.id, "finds": self.finds.load(Ordering::Relaxed) }));
             }
         }
         true
@@ -434,27 +493,36 @@ impl Hunt {
         let view = EntryView { address, prefix_len, suffix_len, tries: self.tried.load(Ordering::Relaxed), at: now_ms() };
         // The main pattern's key is written at once. Hunt list finds can come in bursts, so the
         // vault writes those at most once a second (`Vault::add_soon`).
-        let entry = Entry { view: view.clone(), seed };
-        let (saved, held) = {
+        let entry = Entry { view: view.clone(), seed: vault::Secret::of(&seed) };
+        let (saved, unwritten) = {
             let mut vault = self.vault.held();
             let saved = if event == "hunt-hit" { vault.add(entry) } else { vault.add_soon(entry) };
-            // A find a locked hunt could not write is not lost: it is held, locked, in memory.
-            (saved, vault.holding())
+            // A find that could not be written is not lost: it is held in memory.
+            (saved, vault.unwritten())
         };
-        let finds = self.finds.load(Ordering::Relaxed);
-        let hit = Hit { entry: view, saved: saved.is_ok() || held, error: saved.err().unwrap_or_default(), finds };
+        let hit = Hit {
+            hunt: self.id,
+            entry: view,
+            saved: saved.is_ok(),
+            waiting: saved.is_err() && unwritten,
+            error: saved.err().unwrap_or_default(),
+            finds: self.finds.load(Ordering::Relaxed),
+            list_mean: self.list.as_ref().map_or(0.0, |l| l.state.held().words.mean_tries()),
+        };
         let _ = self.app.emit(event, hit);
     }
 
-    /// The hunt list's current lookup table, if it changed since `seen`.
-    fn newer_table(&self, seen: &mut u64) -> Option<Arc<Packed>> {
+    /// The hunt list's lookup table, if it changed since `seen` (u64::MAX: never seen), and the
+    /// places that changed since. None for those means all of it is new.
+    fn newer_table(&self, seen: &mut u64) -> Option<(Arc<Packed>, Option<Vec<usize>>)> {
         let list = self.list.as_ref()?;
-        let version = list.version.load(Ordering::SeqCst);
-        if version == *seen {
+        if list.version.load(Ordering::SeqCst) == *seen {
             return None;
         }
-        *seen = version;
-        Some(list.state.held().1.clone())
+        let live = list.state.held();
+        let changed = live.changed.get(*seen as usize..).map(<[usize]>::to_vec);
+        *seen = live.changed.len() as u64;
+        Some((live.table.clone(), changed))
     }
 
     fn on_cpu(&self) {
@@ -469,7 +537,7 @@ impl Hunt {
         let (mut seen, mut table) = (u64::MAX, None);
         let mut buf = [0u8; 44];
         while self.run.load(Ordering::Relaxed) && !self.on_gpu.load(Ordering::Relaxed) {
-            if let Some(newer) = self.newer_table(&mut seen) {
+            if let Some((newer, _)) = self.newer_table(&mut seen) {
                 table = Some(newer);
             }
             for _ in 0..64 {
@@ -486,29 +554,40 @@ impl Hunt {
         }
     }
 
-    /// Runs batches on the graphics card. If the card fails, or reports a match the CPU does not
-    /// agree with, it is dropped until the app restarts and the hunt carries on with the processor.
+    /// Runs batches on the graphics card. If that fails, the hunt carries on with the processor.
+    /// A card that reported something untrue is dropped until the app restarts. One whose driver
+    /// failed is set up again, checks and all, and the hunt moves back to it.
     fn on_card(self, gpu: Arc<Mutex<Option<Gpu>>>, card: Arc<Mutex<Card>>) {
         let mut slot = gpu.held();
-        // A panic in the middle of a batch counts as a card that failed: its batch key is
-        // wiped below like any other failure's, and the hunt carries on with the processor.
-        let healthy = match slot.as_mut() {
-            Some(g) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.card_loop(g, &card))).unwrap_or(false),
-            None => false,
+        // A panic in the middle of a batch counts as a driver that failed: its batch key is
+        // wiped below like any other failure's.
+        let end = match slot.as_mut() {
+            Some(g) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.card_loop(g, &card)))
+                .unwrap_or_else(|_| Err(Trouble::Hiccup("the graphics driver crashed".into()))),
+            // Another hunt met the failure first: the card is being set up again, or is gone.
+            None => {
+                drop(slot);
+                self.on_cpu();
+                return self.move_to_card_when_ready(gpu, card);
+            }
         };
-        if healthy {
-            return;
-        }
+        let Err(trouble) = end else { return };
         // A card that failed in the middle of a batch may still hold that batch's key.
         if let Some(g) = slot.as_mut() {
             g.wipe();
         }
         *slot = None;
         drop(slot);
-        let off = Card { state: "none", ..Card::default() };
-        *card.held() = off.clone();
-        let _ = self.app.emit("engine-about", about_now(off));
+        let engine = self.app.state::<Engine>();
+        let gone = matches!(trouble, Trouble::Lied(_)) || give_up(&mut engine.failures.held(), Instant::now());
+        let now = Card { state: if gone { "none" } else { "restarting" }, ..Card::default() };
+        *card.held() = now.clone();
+        let _ = self.app.emit("engine-about", about_now(now));
         self.on_cpu();
+        if !gone {
+            reopen(self.app.clone(), gpu.clone(), card.clone());
+            self.move_to_card_when_ready(gpu, card);
+        }
     }
 
     /// For a hunt that began on the processor while the graphics card was still being set up:
@@ -527,19 +606,19 @@ impl Hunt {
         }
     }
 
-    /// False means the card can no longer be trusted.
-    fn card_loop(&self, gpu: &mut Gpu, card: &Mutex<Card>) -> bool {
-        if gpu.set_pattern(self.pat.as_deref()).is_err() || gpu.set_list(None).is_err() {
-            return false;
-        }
+    /// Hunts on the card until the hunt is over, or until something goes wrong with the card.
+    fn card_loop(&self, gpu: &mut Gpu, card: &Mutex<Card>) -> Result<(), Trouble> {
+        gpu.set_pattern(self.pat.as_deref())?;
+        gpu.set_list(None)?;
         let mut seen = u64::MAX;
         while self.run.load(Ordering::Relaxed) {
-            if let Some(table) = self.newer_table(&mut seen) {
-                if gpu.set_list(Some(&table)).is_err() {
-                    return false;
+            if let Some((table, changed)) = self.newer_table(&mut seen) {
+                match changed {
+                    Some(places) => gpu.patch_list(&table, &places)?,
+                    None => gpu.set_list(Some(&table))?,
                 }
             }
-            let Ok((n, seeds)) = gpu.batch() else { return false };
+            let (n, seeds) = gpu.batch()?;
             self.tried.fetch_add(n, Ordering::Relaxed);
             if let Some(note) = gpu.take_note() {
                 let now = {
@@ -553,20 +632,22 @@ impl Hunt {
             // A batch can report a word twice before the card has the updated table; `candidate`
             // keeps the first and passes over the rest. A report that fits nothing is a fault.
             if !seeds.into_iter().all(|seed| self.candidate(seed)) {
-                return false;
+                return Err(Trouble::Lied("the graphics card reported a match that is not one".into()));
             }
         }
-        true
+        Ok(())
     }
 
     /// Reports progress four times a second. The speed is an average over the last two seconds,
     /// which stays steady even though the graphics card counts in big batches.
     fn reporter(self) {
+        stay_awake(true);
         let t0 = Instant::now();
         let mut window = VecDeque::from([(0u64, t0)]);
         loop {
             std::thread::sleep(Duration::from_millis(250));
             if !self.run.load(Ordering::Relaxed) {
+                stay_awake(false);
                 // The hunt was told to stop, but a thread may still be in the middle of a batch
                 // with a find in it. Wait for the last one, so that find still has somewhere to go.
                 let asked = Instant::now();
@@ -584,7 +665,7 @@ impl Hunt {
                     flushed
                 };
                 if let Err(vault_error) = flushed {
-                    let tick = Tick { tried: self.tried.load(Ordering::Relaxed), rate: 0.0, elapsed_ms: t0.elapsed().as_millis() as u64, gpu: false, vault_error };
+                    let tick = Tick { hunt: self.id, tried: self.tried.load(Ordering::Relaxed), rate: 0.0, elapsed_ms: t0.elapsed().as_millis() as u64, gpu: false, vault_error };
                     let _ = self.app.emit("hunt-tick", tick);
                 }
                 // However the hunt ended (found, list done, stopped from the lock screen or by a
@@ -594,7 +675,7 @@ impl Hunt {
                 let engine = self.app.state::<Engine>();
                 let current = engine.run.held();
                 if !current.as_ref().is_some_and(|run| !Arc::ptr_eq(run, &self.run)) {
-                    let _ = self.app.emit("hunt-over", ());
+                    let _ = self.app.emit("hunt-over", self.id);
                 }
                 break;
             }
@@ -606,6 +687,7 @@ impl Hunt {
             let (then, then_t) = window[0];
             window.push_back((now, now_t));
             let tick = Tick {
+                hunt: self.id,
                 tried: now,
                 rate: (now - then) as f64 / (now_t - then_t).as_secs_f64(),
                 elapsed_ms: t0.elapsed().as_millis() as u64,
@@ -615,6 +697,26 @@ impl Hunt {
             let _ = self.app.emit("hunt-tick", tick);
         }
     }
+}
+
+/// Sets the card up again after its driver failed, in the background. Whatever hunts by then is
+/// waiting for its state to say "ready" (`move_to_card_when_ready`).
+fn reopen(app: AppHandle, gpu: Arc<Mutex<Option<Gpu>>>, card: Arc<Mutex<Card>>) {
+    std::thread::spawn(move || {
+        let opened = REOPEN_AFTER.iter().find_map(|&secs| {
+            std::thread::sleep(Duration::from_secs(secs));
+            open_card(&app).ok()
+        });
+        let now = match opened {
+            Some((g, now)) => {
+                *gpu.held() = Some(g);
+                now
+            }
+            None => Card { state: "none", ..Card::default() },
+        };
+        *card.held() = now.clone();
+        let _ = app.emit("engine-about", about_now(now));
+    });
 }
 
 #[tauri::command]
@@ -668,11 +770,15 @@ pub fn hunt_estimate(start: String, end: String, any_case: bool, list: String, s
     Ok(estimate(&pat, &words, soon_tries))
 }
 
-#[tauri::command]
+/// `hunt`: the window's own number for this hunt. Everything the hunt reports carries it, so the
+/// window can tell a late word from an earlier hunt from news about this one.
+#[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
 pub fn hunt_start(
     app: AppHandle,
     engine: State<Engine>,
     vault: State<SharedVault>,
+    hunt: u64,
     start: String,
     end: String,
     any_case: bool,
@@ -695,10 +801,12 @@ pub fn hunt_start(
     let state = engine.card.held().state;
     let on_gpu = state == "ready";
     let hunt = Hunt {
+        id: hunt,
+        won: Arc::default(),
         pat: pat.map(Arc::new),
         list: words.map(|w| {
             let table = Arc::new(w.pack());
-            Arc::new(List { state: Mutex::new((w, table)), version: AtomicU64::new(0) })
+            Arc::new(List { state: Mutex::new(Live { words: w, table, changed: Vec::new() }), version: AtomicU64::new(0) })
         }),
         finds: Arc::default(),
         run,
@@ -714,7 +822,7 @@ pub fn hunt_start(
         hunt.go(move |hunt| hunt.on_card(gpu, card));
     } else {
         hunt.on_cpu();
-        if state == "starting" {
+        if state == "starting" || state == "restarting" {
             hunt.go(move |hunt| hunt.move_to_card_when_ready(gpu, card));
         }
     }
@@ -752,13 +860,13 @@ pub fn password_check(password: String, beside: Option<String>) -> Strength {
 pub fn vault_create(vault: State<SharedVault>, ask: State<crate::backup::SharedAsk>, password: String) -> Result<String, String> {
     let password = Zeroizing::new(password);
     let mut vault = vault.held();
-    let made = vault.create(&password, vault::DEFAULT_KDF)?;
+    let made = crate::making_key(|| vault.create(&password, vault::DEFAULT_KDF))?;
     // Under the vault lock, like the `close` of a lock, so the two can't cross.
     ask.reopen();
     Ok(made)
 }
 
-/// Opens the vault. `Older` and `Changed` are warnings for the user, answered with
+/// Opens the vault. `Older`, `Changed` and `Damaged` are warnings for the user, answered with
 /// `vault_accept` or `vault_lock`.
 #[tauri::command(async)]
 pub fn vault_unlock(vault: State<SharedVault>, ask: State<crate::backup::SharedAsk>, password: String) -> Result<Opened, String> {
@@ -776,6 +884,13 @@ pub fn vault_recover(vault: State<SharedVault>, ask: State<crate::backup::Shared
     let opened = vault.recover(&recovery_key, &password, vault::DEFAULT_KDF)?;
     ask.reopen();
     Ok(opened)
+}
+
+/// A new vault recovery key in place of the old one. Takes the vault password.
+#[tauri::command(async)]
+pub fn vault_renew_recovery(vault: State<SharedVault>, password: String) -> Result<String, String> {
+    let password = Zeroizing::new(password);
+    crate::making_key(|| vault.held().renew_recovery(&password))
 }
 
 /// "Open anyway", after an `Older` or `Changed` warning.
@@ -821,6 +936,20 @@ pub fn vault_destroy(
     ask.close();
     backup.held().forget();
     vault.held().destroy(&password)
+}
+
+/// For someone who can open the vault no more: moves its file aside, so a new vault can be made.
+/// Nothing is deleted. Returns where the file is now.
+#[tauri::command(async)]
+pub fn vault_set_aside(engine: State<Engine>, vault: State<SharedVault>) -> Result<String, String> {
+    if engine.hunting() {
+        return Err("Stop the hunt first: its finds belong to this vault.".into());
+    }
+    let mut vault = vault.held();
+    if vault.guarding() {
+        vault.end_hunt()?;
+    }
+    Ok(vault.set_aside()?.display().to_string())
 }
 
 #[tauri::command]
@@ -905,6 +1034,21 @@ mod tests {
         assert!(verify(&seed, address));
         assert!(!verify(&[8u8; 32], address));
         assert!(!verify(&seed, "not-base58-0OIl"));
+    }
+
+    #[test]
+    fn a_driver_gets_a_few_failures_an_hour() {
+        let (t0, mut failures) = (Instant::now(), Vec::new());
+        for minute in 0..4 {
+            assert!(!give_up(&mut failures, t0 + Duration::from_secs(60 * minute)));
+        }
+        // Hours later the old ones no longer count, and one a day never adds up.
+        for day in 1..10 {
+            assert!(!give_up(&mut failures, t0 + Duration::from_secs(86_400 * day)));
+        }
+        let t1 = t0 + Duration::from_secs(86_400 * 20);
+        let verdicts: Vec<bool> = (0..5).map(|s| give_up(&mut failures, t1 + Duration::from_secs(s))).collect();
+        assert_eq!(verdicts, [false, false, false, false, true]);
     }
 
     #[test]

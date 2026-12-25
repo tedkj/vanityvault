@@ -2,6 +2,7 @@
   // The Engine window: what this PC hunts with, how the graphics card was tuned, a way to have it
   // timed again, and the one question about sharing the card's speed. Sharing goes through the
   // Send window like every other request, so the exact message is shown before anything leaves.
+  import { trap } from './focus';
   import { engine, type EngineDetails } from './engine';
 
   let { onClose, onChanged }: { onClose: () => void; onChanged: () => void } = $props();
@@ -56,7 +57,7 @@
 <svelte:window onkeydown={onKey} onresize={fold} />
 
 <div class="veil">
-  <div class="sheet eng" role="dialog" aria-modal="true" aria-labelledby="eng-t" bind:this={sheet} onscroll={fold}>
+  <div class="sheet eng" role="dialog" aria-modal="true" use:trap aria-labelledby="eng-t" bind:this={sheet} onscroll={fold}>
     <div class="label">Engine</div>
     <h2 id="eng-t">What this PC hunts with</h2>
 
@@ -75,7 +76,7 @@
             {#if d.card.state === 'ready'}
               <b>{d.card.name}</b>
               <span>{VENDOR[d.card.vendor] ? `${VENDOR[d.card.vendor]} · ` : ''}driver {d.card.driver || 'unknown'}</span>
-            {:else if d.card.state === 'starting'}
+            {:else if d.card.state === 'starting' || d.card.state === 'restarting'}
               <b>Being set up</b>
               <span>The driver is preparing the key program. Hunts use the processor until it is done.</span>
             {:else}

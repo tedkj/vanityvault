@@ -50,11 +50,45 @@ const FORMAT_WAITING: u32 = 2;
 /// Hunt list finds that come within this long of the last save wait for the next one, so a
 /// burst of hundreds of finds is one write of the file and not hundreds (see `add_soon`).
 const SAVE_GAP: Duration = Duration::from_secs(1);
-const MIN_SCORE: u8 = 3;
+const MIN_SCORE: u8 = 4;
 pub(crate) const RECOVERY_BYTES: usize = 20;
 const B32: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
-pub(crate) type Secret = Zeroizing<[u8; 32]>;
+/// 32 secret bytes that are wiped when dropped. They live in a box, so moving a `Secret` moves a
+/// pointer: a plain array would be copied, and the copy left behind is never wiped.
+#[derive(Clone)]
+pub struct Secret(Box<Zeroizing<[u8; 32]>>);
+
+impl Secret {
+    fn blank() -> Self {
+        Self(Box::new(Zeroizing::new([0u8; 32])))
+    }
+
+    pub(crate) fn random() -> Self {
+        let mut s = Self::blank();
+        OsRng.fill_bytes(&mut s[..]);
+        s
+    }
+
+    pub(crate) fn of(bytes: &[u8; 32]) -> Self {
+        let mut s = Self::blank();
+        s.copy_from_slice(bytes);
+        s
+    }
+}
+
+impl std::ops::Deref for Secret {
+    type Target = [u8; 32];
+    fn deref(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Secret {
+    fn deref_mut(&mut self) -> &mut [u8; 32] {
+        &mut self.0
+    }
+}
 
 /// Argon2id cost. The default takes about a second on a normal PC.
 #[derive(Clone, Copy)]
@@ -123,6 +157,10 @@ struct VaultFile {
     /// Finds made while the vault was locked, until the next unlock moves them into `entries`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     waiting: Vec<Waiting>,
+    /// Entries that could not be read any more, set apart when the user accepted that (`accept`).
+    /// Nothing uses them. They are kept because a damaged key is still the user's to decide on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    damaged: Vec<FileEntry>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -141,7 +179,7 @@ struct State {
     wraps: String,
 }
 
-/// What opening the vault found. The vault is open in all three cases; the last two are for the
+/// What opening the vault found. The vault is open in every case; all but the first are for the
 /// user to look at and then `accept` or lock again.
 #[derive(Serialize, Clone, Copy, PartialEq, Debug)]
 #[serde(rename_all = "lowercase")]
@@ -151,6 +189,8 @@ pub enum Opened {
     Older,
     /// The list of keys is not the one the app last saved, or the state record is gone or unreadable.
     Changed,
+    /// Some keys in the file can't be read (a disk error, a broken copy). The rest are open.
+    Damaged,
 }
 
 /// SHA-256 over the parts of the file that decide who can open it.
@@ -243,9 +283,15 @@ struct Open {
     saved_at: Option<Instant>,
     /// The highest save counter known for this vault, from the file or from this PC's memory.
     counter: u64,
-    /// True while an `Older` or `Changed` warning waits for the user's answer. Until `accept`,
+    /// SHA-256 of the file as this vault last read or wrote it, to notice another file put in its
+    /// place. None for a new vault, which has no file yet.
+    written: Option<[u8; 32]>,
+    /// True while an `Older`, `Changed` or `Damaged` warning waits for the user's answer. Until `accept`,
     /// the file is written without a new state record, so the warning is still there next time.
     pending: bool,
+    /// True once this open vault made a new recovery key. A save from another PC that still has the
+    /// old one is then not `later`: it would bring the old key back to life.
+    renewed: bool,
 }
 
 /// What a hunt holds while the vault is locked under it: the file as last written, and the
@@ -307,21 +353,26 @@ fn master_key(password: &str, kdf: &KdfFile) -> Result<Secret, String> {
     stretch(password, &salt, Kdf { m_kib: kdf.m_kib, t: kdf.t, p: kdf.p })
 }
 
+const NO_MEMORY: &str = "This PC could not run the password step: not enough free memory. Close some other programs and try again.";
+
 /// The slow password step (Argon2id): turns a password and a salt into a master key.
 pub(crate) fn stretch(password: &str, salt: &[u8], kdf: Kdf) -> Result<Secret, String> {
     let params = Params::new(kdf.m_kib, kdf.t, kdf.p, Some(32)).map_err(|_| "The password settings are not valid.")?;
-    let mut out = Zeroizing::new([0u8; 32]);
+    let mut out = Secret::blank();
     // The memory the step works in is ours, so that it is wiped when the step is done: the
     // library's own buffer is not.
-    let mut work = Zeroizing::new(vec![argon2::Block::default(); params.block_count()]);
+    // Asked for in a way that can fail: a PC short of memory gets a message and not a dead app.
+    let mut work = Zeroizing::new(Vec::new());
+    work.try_reserve_exact(params.block_count()).map_err(|_| NO_MEMORY)?;
+    work.resize(params.block_count(), argon2::Block::default());
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
         .hash_password_into_with_memory(password.as_bytes(), salt, &mut out[..], &mut work[..])
-        .map_err(|_| "This PC could not run the password step (not enough free memory?).")?;
+        .map_err(|_| NO_MEMORY)?;
     Ok(out)
 }
 
 pub(crate) fn derive(ikm: &[u8], info: &str) -> Secret {
-    let mut out = Zeroizing::new([0u8; 32]);
+    let mut out = Secret::blank();
     Hkdf::<Sha256>::new(None, ikm).expand(info.as_bytes(), &mut out[..]).expect("32 bytes is a valid HKDF length");
     out
 }
@@ -344,12 +395,7 @@ pub(crate) fn unseal(key: &[u8; 32], aad: &str, s: &Sealed) -> Option<Zeroizing<
 }
 
 pub(crate) fn to_secret(bytes: &[u8]) -> Option<Secret> {
-    let mut out = Zeroizing::new([0u8; 32]);
-    if bytes.len() != 32 {
-        return None;
-    }
-    out.copy_from_slice(bytes);
-    Some(out)
+    bytes.try_into().ok().map(Secret::of)
 }
 
 pub(crate) fn recovery_text(bytes: &[u8; RECOVERY_BYTES]) -> String {
@@ -400,8 +446,11 @@ impl Entry {
 
     /// Plaintext of an entry: the 32-byte seed, then the public details as JSON.
     pub(crate) fn plain(&self) -> Zeroizing<Vec<u8>> {
-        let mut out = Zeroizing::new(self.seed.to_vec());
-        out.extend_from_slice(&serde_json::to_vec(&self.view).expect("plain data always serializes"));
+        let view = serde_json::to_vec(&self.view).expect("plain data always serializes");
+        // At full size from the start: a buffer that grows leaves its old bytes behind.
+        let mut out = Zeroizing::new(Vec::with_capacity(32 + view.len()));
+        out.extend_from_slice(&self.seed[..]);
+        out.extend_from_slice(&view);
         out
     }
 
@@ -469,7 +518,7 @@ impl Vault {
         let state = State { n: o.counter, ids: fingerprint(&o.file), waiting: waiting_ids(&o.file), wraps: wraps(&o.file) };
         let plain = serde_json::to_vec(&state).expect("plain data always serializes");
         o.file.state = Some(seal(&o.key, &aad(&o.file.vault_id, "state"), &plain));
-        let written = Self::write(path, &o.file)?;
+        let written = Self::replace(path, o)?;
         remember(seen, &o.file.vault_id, Some(o.counter));
         Ok(written)
     }
@@ -489,6 +538,11 @@ impl Vault {
     /// current save.
     pub fn accept(&mut self) -> Result<(), String> {
         let o = self.open.as_mut().ok_or("The vault is locked.")?;
+        // Entries that did not open are set apart, so they are warned about once and not forever.
+        let whole: HashSet<&str> = o.entries.iter().map(|s| s.id.as_str()).collect();
+        let (good, bad): (Vec<_>, Vec<_>) = std::mem::take(&mut o.file.entries).into_iter().partition(|fe| whole.contains(fe.id.as_str()));
+        o.file.entries = good;
+        o.file.damaged.extend(bad);
         Self::stamp(&self.path, &self.seen, o)?;
         // Only once the file really is the current save.
         o.pending = false;
@@ -505,7 +559,8 @@ impl Vault {
         }
     }
 
-    fn read(&self) -> Result<VaultFile, String> {
+    /// The vault file and its SHA-256.
+    fn read(&self) -> Result<(VaultFile, [u8; 32]), String> {
         let text = fs::read(&self.path).map_err(|e| format!("Could not read the vault file: {e}"))?;
         let file: VaultFile = serde_json::from_slice(&text).map_err(|_| "The vault file is damaged.")?;
         if (file.format != FORMAT && file.format != FORMAT_WAITING) || file.kdf.alg != "argon2id" {
@@ -517,7 +572,107 @@ impl Vault {
         if !(1..=1_048_576).contains(&k.m_kib) || !(1..=10).contains(&k.t) || !(1..=4).contains(&k.p) {
             return Err("The vault file is damaged.".into());
         }
-        Ok(file)
+        Ok((file, Sha256::digest(&text).into()))
+    }
+
+    /// The file's bytes. A virus scanner or a sync tool can hold it for a moment: a few tries, as
+    /// in `write`.
+    fn look(path: &Path) -> std::io::Result<Vec<u8>> {
+        let mut tries = 0;
+        loop {
+            match fs::read(path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound && tries < 9 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                read => return read,
+            }
+        }
+    }
+
+    /// `bytes`, if they are a later save of the open vault (made on another PC and brought here by
+    /// a sync tool) and hold every key that is open here, with that save's number. The number alone
+    /// is not enough: two PCs can each have saved since they last met, and then the higher one
+    /// lacks what the other found. A file like that is not `later`, and both are kept.
+    fn later(bytes: &[u8], o: &Open) -> Option<(VaultFile, u64)> {
+        let f = serde_json::from_slice::<VaultFile>(bytes).ok().filter(|f| f.vault_id == o.file.vault_id)?;
+        let plain = unseal(&o.key, &aad(&f.vault_id, "state"), f.state.as_ref()?)?;
+        let n = serde_json::from_slice::<State>(&plain).ok()?.n;
+        let same_recovery = f.key_by_recovery.nonce == o.file.key_by_recovery.nonce && f.key_by_recovery.ct == o.file.key_by_recovery.ct;
+        if n <= o.counter || (o.renewed && !same_recovery) {
+            return None;
+        }
+        let (theirs, _) = Self::load_entries(&f, &o.key);
+        let theirs: HashSet<&str> = theirs.iter().map(|s| s.entry.view.address.as_str()).collect();
+        o.entries.iter().all(|s| theirs.contains(s.entry.view.address.as_str())).then_some((f, n))
+    }
+
+    /// Whether the open vault, with nothing unsaved, has to be written again because its file is
+    /// gone or another one is there. Not when that one is a later save of this same vault: then
+    /// it is the open vault that is behind.
+    fn pushed_out(path: &Path, o: &Open) -> bool {
+        // Under an unanswered warning the file is the user's to decide on.
+        if o.pending {
+            return false;
+        }
+        match Self::look(path) {
+            Ok(bytes) => o.written.is_some_and(|w| Sha256::digest(&bytes)[..] != w[..]) && Self::later(&bytes, o).is_none(),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        }
+    }
+
+    /// Takes over a later save of the open vault from the file, if one is there. Only for a vault
+    /// with nothing unsaved. False when that save would open with a warning: it is left alone.
+    fn catch_up(&mut self) -> bool {
+        let Some(o) = &self.open else { return true };
+        let Some((_, n)) = Self::look(&self.path).ok().and_then(|bytes| Self::later(&bytes, o)) else { return true };
+        let Ok((file, written)) = self.read() else { return false };
+        let (entries, damaged) = Self::load_entries(&file, &o.key);
+        let (found, counter, _) = self.assess(&file, &o.key);
+        if damaged || found != Opened::Open || counter < n {
+            return false;
+        }
+        let Some(o) = &mut self.open else { return true };
+        (o.file, o.written, o.entries, o.counter) = (file, Some(written), entries, counter);
+        true
+    }
+
+    /// Writes the open vault over the file it last read or wrote. If another file is there now
+    /// (a vault from another PC, a backup put back, a sync tool), that one may be the only copy
+    /// of somebody's keys: it is moved aside under a new name first, never overwritten.
+    fn replace(path: &Path, o: &mut Open) -> Result<[u8; 32], String> {
+        let ours = match Self::look(path) {
+            Ok(bytes) => o.written.is_some_and(|w| Sha256::digest(&bytes)[..] == w[..]),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(e) => return Err(format!("Could not save the vault file: {e}")),
+        };
+        if !ours {
+            Self::put_aside(path, "replaced")?;
+        }
+        let written = Self::write(path, &o.file)?;
+        o.written = Some(written);
+        Ok(written)
+    }
+
+    /// Renames the vault file to `vault.<why>-<time>.json`, next to where it was.
+    fn put_aside(path: &Path, why: &str) -> Result<PathBuf, String> {
+        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        let to = path.with_file_name(format!("vault.{why}-{ms}.json"));
+        fs::rename(path, &to).map_err(|e| format!("Could not move the vault file aside: {e}"))?;
+        Ok(to)
+    }
+
+    /// For someone who has lost both the password and the recovery key: the vault file is moved
+    /// aside, so a new vault can be made. Nothing is deleted, so it needs no password: a program
+    /// or person at this PC could rename the file just as well. Returns the file's new place.
+    pub fn set_aside(&mut self) -> Result<PathBuf, String> {
+        if self.open.is_some() {
+            return Err("The vault is open.".into());
+        }
+        if self.guard.is_some() {
+            return Err("Stop the hunt first: its finds belong to this vault.".into());
+        }
+        Self::put_aside(&self.path, "set-aside")
     }
 
     /// Writes to a temporary file first and then swaps it in, so a crash can't leave half a vault.
@@ -548,16 +703,19 @@ impl Vault {
         Ok(Sha256::digest(&bytes).into())
     }
 
-    fn load_entries(file: &VaultFile, key: &[u8; 32]) -> Result<Vec<Stored>, String> {
-        file.entries
+    /// The file's keys, and whether any of them could not be read. One bad entry must not keep
+    /// the user from the good ones.
+    fn load_entries(file: &VaultFile, key: &[u8; 32]) -> (Vec<Stored>, bool) {
+        let entries: Vec<Stored> = file
+            .entries
             .iter()
-            .map(|fe| {
-                unseal(key, &aad(&file.vault_id, &format!("entry/{}", fe.id)), &fe.sealed)
-                    .and_then(|p| Entry::from_plain(&p))
-                    .map(|entry| Stored { id: fe.id.clone(), entry })
-                    .ok_or_else(|| "The vault file is damaged: one of its keys can't be read.".to_string())
+            .filter_map(|fe| {
+                let plain = unseal(key, &aad(&file.vault_id, &format!("entry/{}", fe.id)), &fe.sealed)?;
+                Some(Stored { id: fe.id.clone(), entry: Entry::from_plain(&plain)? })
             })
-            .collect()
+            .collect();
+        let damaged = entries.len() < file.entries.len();
+        (entries, damaged)
     }
 
     /// Makes a new vault and returns the recovery key, which is shown once and never stored.
@@ -571,7 +729,7 @@ impl Vault {
         let vault_id = hex(&random::<8>());
         let kdf = KdfFile { alg: "argon2id".into(), m_kib: kdf.m_kib, t: kdf.t, p: kdf.p, salt: B64.encode(random::<16>()) };
         let kek = derive(&master_key(password, &kdf)?[..], "vanityvault/v1/kek");
-        let key: Secret = Zeroizing::new(random::<32>());
+        let key = Secret::random();
         let recovery = Zeroizing::new(random::<RECOVERY_BYTES>());
         let file = VaultFile {
             format: FORMAT,
@@ -584,8 +742,9 @@ impl Vault {
             local_only: None,
             state: None,
             waiting: Vec::new(),
+            damaged: Vec::new(),
         };
-        let mut o = Open { file, key, entries: Vec::new(), unsaved: 0, saved_at: None, counter: 0, pending: false };
+        let mut o = Open { file, key, entries: Vec::new(), unsaved: 0, saved_at: None, counter: 0, written: None, pending: false, renewed: false };
         Self::stamp(&self.path, &self.seen, &mut o)?;
         // A hunt still holding finds, its vault file gone from under it, hands them to this vault.
         self.opened(o, Opened::Open, Some(&[]), false);
@@ -597,14 +756,15 @@ impl Vault {
         self.flush_open()?;
         // Best effort: what a hunt could not write is still in memory and joins the vault below.
         let _ = self.write_waiting();
-        let file = self.read()?;
+        let (file, written) = self.read()?;
         let kek = derive(&master_key(password, &file.kdf)?[..], "vanityvault/v1/kek");
         let key = unseal(&kek, &aad(&file.vault_id, "key/password"), &file.key_by_password)
             .and_then(|k| to_secret(&k))
             .ok_or("Wrong password.")?;
-        let entries = Self::load_entries(&file, &key)?;
+        let (entries, damaged) = Self::load_entries(&file, &key);
         let (found, counter, expected) = self.assess(&file, &key);
-        Ok(self.opened(Open { file, key, entries, unsaved: 0, saved_at: None, counter, pending: false }, found, expected.as_deref(), false))
+        let found = if damaged && found != Opened::Older { Opened::Damaged } else { found };
+        Ok(self.opened(Open { file, key, entries, unsaved: 0, saved_at: None, counter, written: Some(written), pending: false, renewed: false }, found, expected.as_deref(), false))
     }
 
     /// The last step of opening the vault: the finds of hunts that ran while it was locked join it.
@@ -718,8 +878,14 @@ impl Vault {
             self.open = None;
             return Err("The vault was locked before its warning was answered.".into());
         }
+        // The hunt's record is about to be written into the file: into the newest save there is.
+        if !self.catch_up() {
+            self.open = None;
+            return Err("The vault file was changed by another program, so the vault was locked.".into());
+        }
+        let Some(o) = self.open.as_mut() else { return Ok(()) };
         let id = hex(&random::<8>());
-        let key: Secret = Zeroizing::new(random::<32>());
+        let key = Secret::random();
         let role = |what: &str| aad(&o.file.vault_id, &format!("waiting/{id}/{what}"));
         let (wrapped, count) = (seal(&o.key, &role("key"), &key[..]), seal(&key, &role("count"), b"0"));
         o.file.waiting.push(Waiting { id: id.clone(), key: wrapped, count, finds: Vec::new() });
@@ -745,6 +911,12 @@ impl Vault {
     /// are not lost: they are written at the next chance, or join the vault at the next unlock.
     pub fn holding(&self) -> bool {
         self.guard.as_ref().is_some_and(|g| g.unsaved > 0)
+    }
+
+    /// True when the vault, open or locked under a hunt, holds keys that are not in the file yet.
+    /// They are written at the next chance.
+    pub fn unwritten(&self) -> bool {
+        self.holding() || self.open.as_ref().is_some_and(|o| o.unsaved > 0)
     }
 
     /// True while a hunt's one-off key is held: the hunt runs under the locked vault, or it has
@@ -802,11 +974,32 @@ impl Vault {
         }
     }
 
+    /// Makes a new recovery key for the open vault and returns it, to be shown once. The old one no
+    /// longer opens this file. (The vault key stays: an earlier copy of the file still opens with
+    /// the old recovery key, as with an old password.)
+    pub fn renew_recovery(&mut self, password: &str) -> Result<String, String> {
+        self.check(password)?;
+        let o = self.open.as_mut().ok_or("The vault is locked.")?;
+        if o.pending {
+            return Err("Lock the vault and answer its warning first.".into());
+        }
+        let recovery = Zeroizing::new(random::<RECOVERY_BYTES>());
+        let sealed = seal(&derive(&recovery[..], "vanityvault/v1/recovery"), &aad(&o.file.vault_id, "key/recovery"), &o.key[..]);
+        let old = std::mem::replace(&mut o.file.key_by_recovery, sealed);
+        if let Err(e) = Self::save(&self.path, &self.seen, o) {
+            // Nobody gets to see the new key, so the old one has to stay the one that works.
+            o.file.key_by_recovery = old;
+            return Err(e);
+        }
+        o.renewed = true;
+        Ok(recovery_text(&recovery))
+    }
+
     /// Opens the vault with the recovery key and sets a new password. The recovery key stays valid.
     pub fn recover(&mut self, recovery_key: &str, new_password: &str, kdf: Kdf) -> Result<Opened, String> {
         self.flush_open()?;
         let _ = self.write_waiting();
-        let mut file = self.read()?;
+        let (mut file, written) = self.read()?;
         let recovery = recovery_bytes(recovery_key).ok_or("That is not a valid recovery key. It has 32 letters and digits.")?;
         let key = unseal(&derive(&recovery[..], "vanityvault/v1/recovery"), &aad(&file.vault_id, "key/recovery"), &file.key_by_recovery)
             .and_then(|k| to_secret(&k))
@@ -814,14 +1007,16 @@ impl Vault {
         if !strength(new_password).ok {
             return Err("That password is too easy to guess. Use a longer phrase.".into());
         }
-        let entries = Self::load_entries(&file, &key)?;
+        let (entries, damaged) = Self::load_entries(&file, &key);
         // The new password goes into the file as it is: its state record stays for `accept`.
         let (opened, counter, expected) = self.assess(&file, &key);
+        let opened = if damaged && opened != Opened::Older { Opened::Damaged } else { opened };
         file.kdf = KdfFile { alg: "argon2id".into(), m_kib: kdf.m_kib, t: kdf.t, p: kdf.p, salt: B64.encode(random::<16>()) };
         let kek = derive(&master_key(new_password, &file.kdf)?[..], "vanityvault/v1/kek");
         file.key_by_password = seal(&kek, &aad(&file.vault_id, "key/password"), &key[..]);
-        Self::write(&self.path, &file)?;
-        Ok(self.opened(Open { file, key, entries, unsaved: 0, saved_at: None, counter, pending: false }, opened, expected.as_deref(), true))
+        let mut o = Open { file, key, entries, unsaved: 0, saved_at: None, counter, written: Some(written), pending: false, renewed: false };
+        Self::replace(&self.path, &mut o)?;
+        Ok(self.opened(o, opened, expected.as_deref(), true))
     }
 
     /// True when `password` is this vault's password. Changes nothing.
@@ -833,7 +1028,7 @@ impl Vault {
     pub fn check(&self, password: &str) -> Result<(), String> {
         let wrong = || "Wrong vault password.".to_string();
         let Some(o) = &self.open else {
-            let file = self.read()?;
+            let (file, _) = self.read()?;
             let kek = derive(&master_key(password, &file.kdf)?[..], "vanityvault/v1/kek");
             return unseal(&kek, &aad(&file.vault_id, "key/password"), &file.key_by_password).map(|_| ()).ok_or_else(wrong);
         };
@@ -851,7 +1046,7 @@ impl Vault {
         // The open vault's own id, not whatever file is on disk now.
         let vault_id = match &self.open {
             Some(o) => o.file.vault_id.clone(),
-            None => self.read()?.vault_id,
+            None => self.read()?.0.vault_id,
         };
         self.open = None;
         self.guard = None;
@@ -870,7 +1065,7 @@ impl Vault {
         if o.pending {
             // An unanswered warning stays: the old state record no longer fits the file, so the
             // next opening warns again.
-            Self::write(path, &o.file)?;
+            Self::replace(path, o)?;
         } else {
             Self::stamp(path, seen, o)?;
         }
@@ -922,6 +1117,10 @@ impl Vault {
         let before = self.cloud();
         let o = self.open.as_mut().ok_or("The vault is locked.")?;
         let now = account.map(|(name, mark)| format!("{name}/{mark}"));
+        // Signing in to the account it already remembers changes nothing, so nothing is written.
+        if before == now && now.is_some() == o.file.cloud.is_some() {
+            return Ok(());
+        }
         // "This PC only" is about one account's backup: a key taken out of that one. When the
         // account is forgotten, deleted or another one takes its place, the marks go, or a new
         // account's automatic backup would leave those keys out for good.
@@ -1026,10 +1225,13 @@ impl Vault {
         }
     }
 
-    /// Writes the waiting keys now, if there are any.
+    /// Writes the waiting keys now, if there are any. The lock and closing the app call this last,
+    /// so it also looks at the file: if a sync or backup tool has put another one there, or taken
+    /// it away, the open vault may be the only place left with the newest keys, and is written
+    /// again (`pushed_out`). (Not under an unanswered warning: the user may be the one who changed it.)
     pub fn flush(&mut self) -> Result<(), String> {
         match &mut self.open {
-            Some(o) if o.unsaved > 0 => Self::save(&self.path, &self.seen, o),
+            Some(o) if o.unsaved > 0 || Self::pushed_out(&self.path, o) => Self::save(&self.path, &self.seen, o),
             Some(_) => Ok(()),
             None => self.write_waiting(),
         }
@@ -1082,8 +1284,12 @@ impl Vault {
             std::io::ErrorKind::AlreadyExists => format!("{} already exists.", path.display()),
             _ => format!("Could not write the key file: {e}"),
         })?;
-        f.write_all(text.as_bytes()).map_err(|e| format!("Could not write the key file: {e}"))?;
-        f.sync_all().map_err(|e| format!("Could not write the key file: {e}"))?;
+        if let Err(e) = f.write_all(text.as_bytes()).and_then(|()| f.sync_all()) {
+            // No half a secret key left lying in the folder.
+            drop(f);
+            let _ = fs::remove_file(&path);
+            return Err(format!("Could not write the key file: {e}"));
+        }
         Ok(path)
     }
 
@@ -1166,7 +1372,7 @@ mod tests {
     }
 
     fn entry(seed_byte: u8) -> Entry {
-        let seed = Zeroizing::new([seed_byte; 32]);
+        let seed = Secret::of(&[seed_byte; 32]);
         let public = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
         let view = EntryView { address: bs58::encode(public).into_string(), prefix_len: 3, suffix_len: 0, tries: 42, at: 1_700_000_000_000 };
         Entry { view, seed }
@@ -1246,7 +1452,276 @@ mod tests {
         file.entries[0].sealed = b;
         file.entries[1].sealed = a;
         fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
-        assert!(s.vault().unlock(PW).unwrap_err().contains("damaged"));
+        // Neither opens in the other's place.
+        let mut v = s.vault();
+        assert_eq!(v.unlock(PW).unwrap(), Opened::Damaged);
+        assert!(v.list().is_empty());
+    }
+
+    #[test]
+    fn one_damaged_key_does_not_lock_the_others_in() {
+        let s = Scratch::new("damaged");
+        let path = s.0.join("vault.json");
+        let mut v = s.vault();
+        let recovery = v.create(PW, FAST).unwrap();
+        for n in [7, 8, 9] {
+            v.add(entry(n)).unwrap();
+        }
+        let mut file: VaultFile = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let ct = &mut file.entries[1].sealed.ct;
+        let flipped = if ct.starts_with('A') { "B" } else { "A" };
+        ct.replace_range(..1, flipped);
+        fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+
+        // Both ways in open the other two, and say so until the user has accepted it.
+        let mut v = s.vault();
+        assert_eq!(v.unlock(PW).unwrap(), Opened::Damaged);
+        assert_eq!(v.list().len(), 2);
+        v.lock().unwrap();
+        assert_eq!(v.recover(&recovery, PW, FAST).unwrap(), Opened::Damaged);
+        v.add(entry(10)).unwrap();
+        v.accept().unwrap();
+        v.lock().unwrap();
+        assert_eq!(v.unlock(PW).unwrap(), Opened::Open);
+        assert_eq!(v.list().len(), 3);
+        // The entry that can't be read is still in the file.
+        let file: VaultFile = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!((file.entries.len(), file.damaged.len()), (3, 1));
+    }
+
+    #[test]
+    fn a_vault_file_put_in_the_way_is_moved_aside_and_not_overwritten() {
+        let (s, other) = (Scratch::new("in-the-way"), Scratch::new("in-the-way-other"));
+        let mut old = other.vault();
+        old.create(PW, FAST).unwrap();
+        old.add(entry(50)).unwrap();
+        let foreign = fs::read(other.0.join("vault.json")).unwrap();
+
+        let mut v = s.vault();
+        v.create(PW, FAST).unwrap();
+        v.add(entry(1)).unwrap();
+        fs::write(s.0.join("vault.json"), &foreign).unwrap();
+        v.add(entry(2)).unwrap();
+        v.add(entry(3)).unwrap();
+        v.lock().unwrap();
+
+        let aside: Vec<PathBuf> = fs::read_dir(&s.0).unwrap().map(|e| e.unwrap().path()).filter(|p| p.to_string_lossy().contains("vault.replaced-")).collect();
+        assert_eq!(aside.len(), 1);
+        assert_eq!(fs::read(&aside[0]).unwrap(), foreign);
+        v.unlock(PW).unwrap();
+        assert_eq!(v.list().len(), 3);
+    }
+
+    #[test]
+    fn an_old_file_put_back_under_an_open_vault_does_not_cost_the_newer_keys() {
+        let s = Scratch::new("put-back");
+        let path = s.0.join("vault.json");
+        let mut v = s.vault();
+        v.create(PW, FAST).unwrap();
+        v.add(entry(1)).unwrap();
+        let old = fs::read(&path).unwrap();
+        v.add(entry(2)).unwrap();
+        // Nothing is waiting to be written when the old copy comes back, or the file goes.
+        fs::write(&path, &old).unwrap();
+        v.lock().unwrap();
+        assert_eq!(v.unlock(PW).unwrap(), Opened::Open);
+        assert_eq!(v.list().len(), 2);
+        fs::remove_file(&path).unwrap();
+        v.lock().unwrap();
+        assert_eq!(v.unlock(PW).unwrap(), Opened::Open);
+        assert_eq!(v.list().len(), 2);
+    }
+
+    #[test]
+    fn a_later_save_from_another_pc_is_left_in_place() {
+        let s = Scratch::new("later-save");
+        let path = s.0.join("vault.json");
+        let mut a = s.vault();
+        a.create(PW, FAST).unwrap();
+        a.add(entry(1)).unwrap();
+        // The same vault on another PC, which adds a key. The sync tool brings that file here.
+        let mut b = s.vault();
+        b.unlock(PW).unwrap();
+        b.add(entry(2)).unwrap();
+        let theirs = fs::read(&path).unwrap();
+        a.lock().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), theirs);
+        assert_eq!(a.unlock(PW).unwrap(), Opened::Open);
+        assert_eq!(a.list().len(), 2);
+    }
+
+    #[test]
+    fn a_lock_under_a_hunt_builds_on_a_later_save_from_another_pc() {
+        let s = Scratch::new("later-save-hunt");
+        let path = s.0.join("vault.json");
+        let mut a = s.vault();
+        a.create(PW, FAST).unwrap();
+        a.add(entry(1)).unwrap();
+        let mut b = s.vault();
+        b.unlock(PW).unwrap();
+        b.add(entry(2)).unwrap();
+        a.lock_for_hunt().unwrap();
+        a.add(entry(3)).unwrap();
+        a.end_hunt().unwrap();
+        assert_eq!(a.unlock(PW).unwrap(), Opened::Open);
+        assert_eq!(a.list().len(), 3);
+        assert_eq!(fs::read_dir(&s.0).unwrap().filter(|f| f.as_ref().unwrap().file_name().to_string_lossy().contains("replaced")).count(), 0);
+
+        // A later save with a key cut out of it is not built on: the vault locks, the hunt has
+        // nowhere to put its finds, and the file stays as it is.
+        b.unlock(PW).unwrap();
+        b.add(entry(4)).unwrap();
+        edit_file(&s, |f| drop(f["entries"].as_array_mut().unwrap().pop()));
+        let cut = fs::read(&path).unwrap();
+        a.lock_for_hunt().unwrap_err();
+        assert_eq!((a.status(), a.guarding()), ("locked", false));
+        assert_eq!(fs::read(&path).unwrap(), cut);
+    }
+
+    #[test]
+    fn a_higher_save_number_without_our_keys_does_not_win() {
+        for hunting in [false, true] {
+            let s = Scratch::new(if hunting { "fork-hunt" } else { "fork" });
+            let path = s.0.join("vault.json");
+            let mut a = s.vault();
+            a.create(PW, FAST).unwrap();
+            a.add(entry(1)).unwrap();
+            let common = fs::read(&path).unwrap();
+            // This PC finds a key, while the other one, which has not seen it, saves twice.
+            a.add(entry(2)).unwrap();
+            fs::write(&path, &common).unwrap();
+            let mut b = s.vault();
+            b.unlock(PW).unwrap();
+            b.add(entry(3)).unwrap();
+            b.add(entry(4)).unwrap();
+            let theirs = fs::read(&path).unwrap();
+            if hunting {
+                a.lock_for_hunt().unwrap();
+                a.end_hunt().unwrap();
+            } else {
+                a.lock().unwrap();
+            }
+            a.unlock(PW).unwrap();
+            assert!(a.list().iter().any(|e| e.address == entry(2).view.address));
+            // And the other PC's save is still there, whole.
+            let kept = fs::read_dir(&s.0).unwrap().map(|f| f.unwrap().path()).find(|p| p.to_string_lossy().contains("replaced"));
+            assert_eq!(fs::read(kept.expect("their file is gone")).unwrap(), theirs);
+        }
+    }
+
+    #[test]
+    fn a_new_recovery_key_replaces_the_old_one() {
+        let s = Scratch::new("renew");
+        let path = s.0.join("vault.json");
+        let mut v = s.vault();
+        let old = v.create(PW, FAST).unwrap();
+        v.add(entry(1)).unwrap();
+        assert!(v.renew_recovery("wrong").is_err());
+        let new = v.renew_recovery(PW).unwrap();
+        assert_ne!(old, new);
+        v.lock().unwrap();
+        assert!(v.renew_recovery(PW).is_err());
+        const NEW: &str = "kite-Glacier-52-trombone-plum";
+        assert!(v.recover(&old, NEW, FAST).is_err());
+        assert_eq!(v.unlock(PW).unwrap(), Opened::Open);
+        v.lock().unwrap();
+        assert_eq!(v.recover(&new, NEW, FAST).unwrap(), Opened::Open);
+        assert_eq!(v.list().len(), 1);
+
+        // When the file can't be written, the old key goes on working, also after the next save.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(v.renew_recovery(NEW).is_err());
+        fs::remove_dir(&path).unwrap();
+        v.lock().unwrap();
+        assert_eq!(v.recover(&new, PW, FAST).unwrap(), Opened::Open);
+        assert_eq!(v.list().len(), 1);
+    }
+
+    #[test]
+    fn a_save_from_another_pc_does_not_bring_the_old_recovery_key_back() {
+        let s = Scratch::new("renew-fork");
+        let path = s.0.join("vault.json");
+        let mut a = s.vault();
+        let old = a.create(PW, FAST).unwrap();
+        let common = fs::read(&path).unwrap();
+        let new = a.renew_recovery(PW).unwrap();
+        fs::write(&path, &common).unwrap();
+        let mut b = s.vault();
+        b.unlock(PW).unwrap();
+        b.add(entry(1)).unwrap();
+        b.add(entry(2)).unwrap();
+        a.lock().unwrap();
+        assert!(a.recover(&old, PW, FAST).is_err());
+        a.recover(&new, PW, FAST).unwrap();
+    }
+
+    #[test]
+    fn an_old_recovery_key_put_back_into_the_file_is_noticed() {
+        let s = Scratch::new("renew-back");
+        let path = s.0.join("vault.json");
+        let read = || serde_json::from_slice::<serde_json::Value>(&fs::read(&path).unwrap()).unwrap()["key_by_recovery"].clone();
+        let mut v = s.vault();
+        v.create(PW, FAST).unwrap();
+        let before = read();
+        v.renew_recovery(PW).unwrap();
+        v.lock().unwrap();
+        assert_ne!(before, read());
+        edit_file(&s, |f| f["key_by_recovery"] = before.clone());
+        assert_eq!(v.unlock(PW).unwrap(), Opened::Changed);
+        assert!(v.renew_recovery(PW).is_err());
+    }
+
+    #[test]
+    fn remembering_the_same_account_again_writes_nothing() {
+        let s = Scratch::new("same-account");
+        let path = s.0.join("vault.json");
+        let mut v = s.vault();
+        v.create(PW, FAST).unwrap();
+        v.set_cloud_account(Some(("ted", "mark"))).unwrap();
+        let before = fs::read(&path).unwrap();
+        v.set_cloud_account(Some(("ted", "mark"))).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before);
+        v.set_cloud_account(None).unwrap();
+        assert_eq!(v.cloud_account(), None);
+    }
+
+    #[test]
+    fn a_file_moved_away_under_a_warning_stays_away() {
+        let s = Scratch::new("moved-away");
+        let path = s.0.join("vault.json");
+        let mut v = s.vault();
+        v.create(PW, FAST).unwrap();
+        v.add(entry(1)).unwrap();
+        v.add(entry(2)).unwrap();
+        v.lock().unwrap();
+        edit_file(&s, |f| drop(f["entries"].as_array_mut().unwrap().pop()));
+        assert_eq!(v.unlock(PW).unwrap(), Opened::Changed);
+        fs::remove_file(&path).unwrap();
+        v.lock().unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_vault_nobody_can_open_is_set_aside_whole() {
+        let s = Scratch::new("set-aside");
+        let mut v = s.vault();
+        v.create(PW, FAST).unwrap();
+        v.add(entry(1)).unwrap();
+        assert!(v.set_aside().is_err(), "not while it is open");
+        v.lock().unwrap();
+        let before = fs::read(s.0.join("vault.json")).unwrap();
+        let to = v.set_aside().unwrap();
+        assert_eq!(v.status(), "none");
+        assert_eq!(fs::read(to).unwrap(), before);
+        v.create(PW, FAST).unwrap();
+        assert!(v.list().is_empty());
+    }
+
+    #[test]
+    fn a_failed_password_step_is_an_error_and_not_a_crash() {
+        // More memory than any PC has.
+        assert!(stretch(PW, &[1; 16], Kdf { m_kib: u32::MAX, t: 1, p: 1 }).is_err());
     }
 
     #[test]

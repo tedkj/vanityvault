@@ -1,6 +1,7 @@
 <script lang="ts">
   // Full transparency: the core shows every request here before it leaves the PC. `raw` is the
   // exact text it will send, and Send sends that same text, byte for byte.
+  import { trap } from './focus';
   import { engine, type NetAsk } from './engine';
 
   let queue = $state<NetAsk[]>([]);
@@ -30,6 +31,7 @@
       case 'recover/start': return ['Sign in with your VanityCloud recovery key', 'A proof made on this PC from your VanityCloud recovery key. It cannot open your keys.'];
       case 'recover/finish': return ['Set your new VanityCloud password', 'Keys made on this PC from your new VanityCloud password. The password itself is not in here.'];
       case 'password': return ['Change your VanityCloud password', 'A proof of your current VanityCloud password and keys made on this PC from the new one. Neither password is in here.'];
+      case 'recovery': return ['Replace your VanityCloud recovery key', 'A proof of your VanityCloud password, and keys made on this PC from the new recovery key. Neither the password nor the recovery key is in here.'];
       case 'account/delete': return ['Delete your backup account', 'A proof of your VanityCloud password. The VanityCloud server then deletes the account and every box in it.'];
       case 'entries/put': return [`Back up ${plural(n('entries'))}`, 'Each key travels as a locked box. Only your password opens it.'];
       case 'entries/delete': return [`Remove ${plural(n('ids'))} from the backup`, 'The box ids only. Your vault on this PC is not touched.'];
@@ -80,7 +82,7 @@
 {#if cur}
   {@const [title, why] = what(cur, body)}
   <div class="veil">
-    <div class="ask" role="dialog" aria-modal="true" aria-labelledby="ask-t">
+    <div class="ask" role="dialog" aria-modal="true" use:trap aria-labelledby="ask-t">
       <div class="top">
         <span class="badge">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z" /><circle cx="12" cy="12" r="3" /></svg>
@@ -143,7 +145,7 @@ Authorization: Bearer (your session pass, hidden){/if}
 <style>
   .veil {
     position: fixed;
-    inset: 0;
+    inset: 44px 0 0;
     z-index: 100;
     display: grid;
     place-items: center;

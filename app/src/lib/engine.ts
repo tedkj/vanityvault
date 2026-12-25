@@ -6,17 +6,20 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { getVersion } from '@tauri-apps/api/app';
 
 // `vaultError` is empty unless writing waiting finds to the vault file just failed.
-export type Tick = { tried: number; rate: number; elapsedMs: number; gpu: boolean; vaultError: string };
+// `hunt` is the number the window gave the hunt: a late word from an earlier hunt is not about this one.
+export type Tick = { hunt: number; tried: number; rate: number; elapsedMs: number; gpu: boolean; vaultError: string };
 export type Entry = { address: string; prefixLen: number; suffixLen: number; tries: number; at: number };
 // `finds` counts the hunt list finds so far in the running hunt.
-export type Hit = Entry & { saved: boolean; error: string; finds: number };
+// `waiting`: not in the vault file yet, but held, and written at the next chance. `listMean`: the
+// average tries between list finds from here on, since found words are not looked for again.
+export type Hit = Entry & { hunt: number; saved: boolean; waiting: boolean; error: string; finds: number; listMean: number };
 // A zero means that part is not in play: `mean` is for the main pattern, `listMean` for the hunt list.
 // `soon` is how many list finds to expect in the first `soonTries` keys of the hunt.
 export type Estimate = { mean: number; words: number; listMean: number; soon: number };
-// The graphics card: 'starting' while it is set up and checked, 'ready' when hunts use it, 'none' when this PC hunts on the processor.
+// The graphics card: 'starting' while it is set up and checked, 'restarting' while that is done again after its driver failed, 'ready' when hunts use it, 'none' when this PC hunts on the processor.
 // `note` is a few words about the card's tuning ("tuned +18%"), or empty. `tuning` is true while the engine is finding the card's fastest build.
 // `driver` is the card's driver version, `vendor` its maker, and `changed` says what is new since the card was last timed on this PC.
-export type Card = { state: 'starting' | 'ready' | 'none'; name: string; note: string; tuning: boolean; driver: string; vendor: '' | 'nvidia' | 'amd' | 'intel'; changed: '' | 'driver' | 'card' };
+export type Card = { state: 'starting' | 'restarting' | 'ready' | 'none'; name: string; note: string; tuning: boolean; driver: string; vendor: '' | 'nvidia' | 'amd' | 'intel'; changed: '' | 'driver' | 'card' };
 // `cpu` is the processor's own name for itself.
 export type About = { threads: number; cpu: string; card: Card };
 // One card's timing, as kept in tune.json next to the vault file. Speeds are keys per second; `at` is seconds since 1970.
@@ -36,8 +39,9 @@ export type Tuned = {
 export type EngineDetails = { cpu: string; threads: number; card: Card; tuned: Tuned | null };
 export type Status = 'none' | 'locked' | 'open';
 // What opening the vault found: 'older' (an older save of the file than this PC last saw) and
-// 'changed' (not the list of keys the app last saved) are warnings to accept or lock again.
-export type Opened = 'open' | 'older' | 'changed';
+// 'changed' (not the list of keys the app last saved) are warnings to accept or lock again, and so
+// is 'damaged' (some keys in the file can't be read; the others opened).
+export type Opened = 'open' | 'older' | 'changed' | 'damaged';
 export type Strength = { score: number; ok: boolean; hint: string };
 // `remembered`: the VanityCloud account this vault knows it has ('' for none), signed in or not.
 // `marked`: false for an account remembered before 0.4.0, whose next sign-in takes the vault password once.
@@ -67,7 +71,7 @@ const previewTuned: Tuned = { card: previewCard.name, driver: '600.00', app: '0.
 // The film in local/video drives the stand-in through two hooks, in the browser preview only:
 // `__card` patches the card as the window sees it (to show a tuning run), `__findNow` ends the hunt.
 const aboutCbs = new Set<(a: About) => void>();
-if (!inTauri)
+if (import.meta.env.DEV && !inTauri)
   (window as unknown as Record<string, unknown>).__card = (patch: Partial<Card>) => {
     Object.assign(previewCard, patch);
     aboutCbs.forEach((cb) => cb({ threads: 15, cpu: 'Preview Processor 9000', card: { ...previewCard } }));
@@ -82,7 +86,8 @@ const real = {
   onAbout: (cb: (a: About) => void) => sub('engine-about', cb),
   estimate: (start: string, end: string, anyCase: boolean, list: string, soonTries: number) =>
     invoke<Estimate>('hunt_estimate', { start, end, anyCase, list, soonTries }),
-  start: (start: string, end: string, anyCase: boolean, list: string) => invoke<Estimate>('hunt_start', { start, end, anyCase, list }),
+  start: (hunt: number, start: string, end: string, anyCase: boolean, list: string) =>
+    invoke<Estimate>('hunt_start', { hunt, start, end, anyCase, list }),
   stop: () => invoke<void>('hunt_stop'),
   onTick: (cb: (t: Tick) => void) => sub('hunt-tick', cb),
   // The main pattern was found, which ends the hunt.
@@ -90,9 +95,9 @@ const real = {
   // A hunt list word was found; the hunt carries on.
   onFind: (cb: (h: Hit) => void) => sub('hunt-find', cb),
   // A hunt with only a list has found every word.
-  onEnd: (cb: (finds: number) => void) => sub('hunt-end', cb),
+  onEnd: (cb: (e: { hunt: number; finds: number }) => void) => sub('hunt-end', cb),
   // The hunt is over, however it ended: also when it was stopped from the lock screen or by a lock.
-  onOver: (cb: () => void) => sub<null>('hunt-over', () => cb()),
+  onOver: (cb: (hunt: number) => void) => sub('hunt-over', cb),
 
   status: () => invoke<Status>('vault_status'),
   // `beside`: the username a VanityCloud password goes with, so a password made from it rates as weak.
@@ -100,9 +105,13 @@ const real = {
   create: (password: string) => invoke<string>('vault_create', { password }),
   unlock: (password: string) => invoke<Opened>('vault_unlock', { password }),
   recover: (recoveryKey: string, password: string) => invoke<Opened>('vault_recover', { recoveryKey, password }),
-  // "Open anyway", after an 'older' or 'changed' warning.
+  // For a vault nobody can open any more: moves its file aside, whole, and returns where it is now.
+  vaultSetAside: () => invoke<string>('vault_set_aside'),
+  // "Open anyway", after a warning.
   vaultAccept: () => invoke<void>('vault_accept'),
   // "Delete everything": check the vault password first, delete the vault file last.
+  // A new recovery key in place of the old one, shown once.
+  renewRecovery: (password: string) => invoke<string>('vault_renew_recovery', { password }),
   vaultCheck: (password: string) => invoke<void>('vault_check', { password }),
   vaultDestroy: (password: string) => invoke<void>('vault_destroy', { password }),
   lock: () => invoke<void>('vault_lock'),
@@ -114,7 +123,9 @@ const real = {
   onLockFailed: (cb: (why: string) => void) => sub<string>('vault-lock-failed', (why) => cb(why || '')),
   // The window was asked to close while keys exist only in memory; `closeAnyway` closes it all the same.
   onCloseBlocked: (cb: (why: string) => void) => sub<string>('close-blocked', (why) => cb(why || '')),
-  closeAnyway: () => invoke<void>('close_anyway'),
+  // `why` is "key" when a recovery key is on screen that nobody has said they saved (`keyOnScreen`).
+  closeAnyway: (why: string) => invoke<void>('close_anyway', { why }),
+  keyOnScreen: (on: boolean) => invoke<void>('key_on_screen', { on }),
   list: () => invoke<Entry[]>('vault_list'),
   // Showing, copying or saving a secret key asks for the vault password again, checked in the core.
   secret: (address: string, password: string) => invoke<string>('vault_secret', { address, password }),
@@ -135,8 +146,10 @@ const real = {
   // signing in to another account than the vault remembers (there it may be left empty).
   backupRegister: (username: string, password: string, vaultPassword: string) =>
     invoke<string>('backup_register', { username, password, vaultPassword }),
+  // Returns a recovery key only when the account was made here a moment ago and its key was never
+  // shown, because the server's answer got lost.
   backupLogin: (username: string, password: string, vaultPassword: string) =>
-    invoke<void>('backup_login', { username, password, vaultPassword }),
+    invoke<string | null>('backup_login', { username, password, vaultPassword }),
   backupRecover: (username: string, recoveryKey: string, password: string, vaultPassword: string) =>
     invoke<void>('backup_recover', { username, recoveryKey, password, vaultPassword }),
   backupLogout: () => invoke<void>('backup_logout'),
@@ -149,6 +162,7 @@ const real = {
   backupRestore: (addresses: string[]) => invoke<number>('backup_restore', { addresses }),
   backupRemove: (addresses: string[], password: string) => invoke<number>('backup_remove', { addresses, password }),
   backupPassword: (current: string, password: string) => invoke<void>('backup_password', { current, password }),
+  backupRenewRecovery: (password: string) => invoke<string>('backup_renew_recovery', { password }),
   backupDeleteAccount: (password: string) => invoke<void>('backup_delete_account', { password }),
   // Nothing goes online until the user answers. `trust`: don't ask again until the vault locks.
   onNetAsk: (cb: (a: NetAsk) => void) => sub('net-ask', cb),
@@ -214,7 +228,7 @@ function mock(): typeof real {
   };
   const strength = (p: string): Strength => {
     const score = Math.min(4, Math.floor(p.length / 5));
-    return { score, ok: score >= 3, hint: score < 3 && p ? 'Short passwords are easy to guess.' : '' };
+    return { score, ok: score >= 4, hint: score < 4 && p ? 'Short passwords are easy to guess.' : '' };
   };
   return {
     about: async () => ({ threads: 15, cpu: 'Preview Processor 9000', card: { state: 'starting', name: '', note: '', tuning: false, driver: '', vendor: '', changed: '' } }),
@@ -227,7 +241,7 @@ function mock(): typeof real {
       return () => (clearTimeout(id), aboutCbs.delete(cb));
     },
     estimate: async (s, e, _c, list, soonTries) => est(s, e, list, soonTries),
-    start: async (s, e, _c, list) => {
+    start: async (hunt, s, e, _c, list) => {
       const numbers = est(s, e, list);
       const mean = numbers.mean || Infinity;
       const words = list.split(/[\s,;]+/).filter(Boolean);
@@ -249,15 +263,15 @@ function mock(): typeof real {
           const entry = { address: mid + w, prefixLen: 0, suffixLen: w.length, tries: Math.round(tried), at: Date.now() };
           entries = [entry, ...entries];
           finds++;
-          findCbs.forEach((cb) => cb({ ...entry, saved: true, error: '', finds }));
+          findCbs.forEach((cb) => cb({ ...entry, hunt, saved: true, waiting: false, error: '', finds, listMean: numbers.listMean }));
         }
-        if (tried < goal) return ticks.forEach((cb) => cb({ tried, rate, elapsedMs: performance.now() - t0, gpu: ready, vaultError: '' }));
+        if (tried < goal) return ticks.forEach((cb) => cb({ hunt, tried, rate, elapsedMs: performance.now() - t0, gpu: ready, vaultError: '' }));
         clearInterval(timer);
         let mid = '';
         for (let i = 0; i < 43 - s.length - e.length; i++) mid += B58[(Math.random() * 58) | 0];
         const entry = { address: s + mid + e, prefixLen: s.length, suffixLen: e.length, tries: Math.round(tried), at: Date.now() };
         entries = [entry, ...entries];
-        hitCbs.forEach((cb) => cb({ ...entry, saved: true, error: '', finds }));
+        hitCbs.forEach((cb) => cb({ ...entry, hunt, saved: true, waiting: false, error: '', finds, listMean: numbers.listMean }));
       }, 250);
       return numbers;
     },
@@ -278,8 +292,8 @@ function mock(): typeof real {
     },
     unlock: async (p) => {
       await pause(900);
-      // The preview shows the two warnings for the passwords "older" and "changed".
-      if (p === 'older' || p === 'changed') return p;
+      // The preview shows the warnings for the passwords "older", "changed" and "damaged".
+      if (p === 'older' || p === 'changed' || p === 'damaged') return p;
       if (p !== 'preview') throw 'Wrong password.';
       status = 'open';
       return 'open';
@@ -297,6 +311,11 @@ function mock(): typeof real {
     onLockFailed: () => () => {},
     onCloseBlocked: () => () => {},
     closeAnyway: async () => {},
+    keyOnScreen: async () => {},
+    vaultSetAside: async () => {
+      status = 'none';
+      return 'C:\\Users\\you\\AppData\\Local\\io.vanityvault.app\\vault.set-aside-1796900000000.json';
+    },
     // Like the real core: locking leaves a running hunt alone.
     lock: async () => {
       status = 'locked';
@@ -345,6 +364,7 @@ function mock(): typeof real {
       await ask('login', { username: u.trim().toLowerCase(), auth_key: fake(32) });
       if (p !== 'preview') throw 'Wrong username or password.';
       user = remembered = u.trim().toLowerCase();
+      return null;
     },
     backupRecover: async (u) => {
       await pause(900);
@@ -378,6 +398,17 @@ function mock(): typeof real {
     backupPassword: async () => {
       await pause(900);
     },
+    backupRenewRecovery: async (p) => {
+      await pause(600);
+      await ask('recovery', { auth_key: fake(32), recovery_auth: fake(32), wrapped_key_recovery: box() });
+      if (!p) throw 'Wrong password.';
+      return 'B4CK-UP2X-PREV-IEW0-NEWK-EYNO-TARE-ALK8';
+    },
+    renewRecovery: async (p) => {
+      await pause(600);
+      if (p === 'wrong') throw 'Wrong vault password.';
+      return 'PREV-IEW0-NEWV-AULT-KEYN-OTAR-EALK-EY99';
+    },
     backupDeleteAccount: async () => {
       await pause(600);
       user = remembered = '';
@@ -403,7 +434,8 @@ function mock(): typeof real {
   };
 }
 
-export const engine = inTauri ? real : mock();
+// The stand-in is left out of the built app: there it could only ever hide a broken bridge.
+export const engine = import.meta.env.DEV && !inTauri ? mock() : real;
 
 export const appVersion = () => (inTauri ? getVersion() : Promise.resolve('preview'));
 

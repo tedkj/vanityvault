@@ -12,11 +12,14 @@
   };
   const today = new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
   let copied = $state(false);
+  let err = $state('');
+  let timer = 0;
 
   async function copy() {
-    await engine.copyPrivate(value);
-    copied = true;
-    setTimeout(() => (copied = false), 4000);
+    err = '';
+    clearTimeout(timer);
+    copied = await engine.copyPrivate(value).then(() => true, (e) => ((err = String(e)), false));
+    if (copied) timer = window.setTimeout(() => (copied = false), 30_000);
   }
 </script>
 
@@ -28,6 +31,7 @@
     <button class="link" onclick={copy}>{copied ? 'Copied. Clears from the clipboard in 30 s' : 'Copy'}</button>
     <button class="link" onclick={() => window.print()}>Print</button>
   </div>
+  {#if err}<div class="hint bad" role="alert">{err}</div>{/if}
 </div>
 
 <!-- The printed sheet: only this, nothing else from the window. -->

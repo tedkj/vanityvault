@@ -1,6 +1,6 @@
 [package]
 name = "vanityvault"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 description = "Finds Solana vanity addresses on your own PC"
 license = "AGPL-3.0-only"
@@ -28,7 +28,10 @@ ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 opencl3 = { version = "0.12", default-features = false, features = ["dynamic", "CL_VERSION_1_2"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_Security", "Win32_System_Memory", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_Security", "Win32_System_Memory", "Win32_System_Power", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_StationsAndDesktops"] }
 
 [profile.release]
 lto = "thin"

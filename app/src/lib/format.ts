@@ -15,7 +15,9 @@ export function cardModel(name: string): string {
 export function big(n: number): string {
   if (!isFinite(n)) return 'too many';
   if (n < 1e3) return String(Math.round(n));
+  if (n >= 1e21) return `10^${Math.floor(Math.log10(n))}`;
   const units: [number, string][] = [
+    [1e18, 'quintillion'],
     [1e15, 'quadrillion'],
     [1e12, 'trillion'],
     [1e9, 'billion'],
@@ -51,3 +53,6 @@ export function clock(ms: number): string {
   const pad = (n: number) => String(n).padStart(2, '0');
   return h ? `${h}:${pad(m)}:${pad(s % 60)}` : `${m}:${pad(s % 60)}`;
 }
+
+/** The user asked Windows for less movement: decoration that scrambles or runs stays still. */
+export const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;

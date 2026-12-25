@@ -6,7 +6,7 @@
   --line2: rgba(255, 255, 255, 0.14);
   --text: #f6f5ef;
   --mute: #a6a9b0;
-  --dim: #70747d;
+  --dim: #7f848e;
   --green: #14f195;
   --violet: #9945ff;
   --cyan: #19d3f3;
@@ -209,10 +209,10 @@ p.lead {
 .meter i.lit {
   background: var(--red);
 }
-.meter[data-score='2'] i.lit {
+.meter[data-score='2'] i.lit,
+.meter[data-score='3'] i.lit {
   background: #f5b83d;
 }
-.meter[data-score='3'] i.lit,
 .meter[data-score='4'] i.lit {
   background: var(--green);
 }
@@ -291,7 +291,8 @@ p.lead {
 /* Pop-ups (delete account, delete everything). */
 .veil {
   position: fixed;
-  inset: 0;
+  /* The title bar stays free, so the window can still be moved, minimized and closed. */
+  inset: 44px 0 0;
   z-index: 90;
   display: grid;
   place-items: center;
@@ -299,6 +300,11 @@ p.lead {
   background: rgb(4 5 7 / 0.72);
   backdrop-filter: blur(6px);
   animation: fade 0.2s ease;
+}
+/* A dialog takes the keyboard when it opens (`trap`), but is not a field: no ring around it. */
+[role='dialog']:focus,
+[role='alertdialog']:focus {
+  outline: 0;
 }
 .sheet {
   width: min(520px, 100%);

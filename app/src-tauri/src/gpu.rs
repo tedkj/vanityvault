@@ -209,15 +209,37 @@ fn cl<T>(r: opencl3::Result<T>) -> Result<T, String> {
     r.map_err(|e| format!("graphics card error: {e}"))
 }
 
-/// The card to use: a separate graphics card beats one built into the processor, then more memory wins.
+/// How a batch can go wrong. The words are for whoever debugs it (and for the tests).
+#[derive(Debug)]
+#[allow(dead_code)]
+pub enum Trouble {
+    /// The driver reported an error: it was reset, updated or is busy. Worth another try later.
+    Hiccup(String),
+    /// The card reported something that is not true. It is not used again until the app restarts.
+    Lied(String),
+}
+
+/// The plain errors are the driver's.
+impl From<String> for Trouble {
+    fn from(e: String) -> Self {
+        Self::Hiccup(e)
+    }
+}
+
+/// How good a choice a device is: a separate graphics card beats one built into the processor,
+/// then more memory wins. One that shares the PC's own memory is a built-in one, whatever its
+/// maker, and may well report more memory than the real card next to it.
+fn score(shares_memory: bool, bytes: u64) -> u64 {
+    ((!shares_memory as u64) << 62) | (bytes >> 2)
+}
+
+/// The card to use.
 fn pick() -> Result<Device, String> {
     let mut best: Option<(u64, Device)> = None;
     for platform in get_platforms().map_err(|_| "no graphics driver with OpenCL on this PC")? {
         for id in platform.get_devices(CL_DEVICE_TYPE_GPU).unwrap_or_default() {
             let device = Device::new(id);
-            let vendor = device.vendor().unwrap_or_default().to_lowercase();
-            let separate = vendor.contains("nvidia") || vendor.contains("advanced micro") || vendor.contains("amd");
-            let score = ((separate as u64) << 62) | (device.global_mem_size().unwrap_or(0) >> 2);
+            let score = score(device.host_unified_memory().unwrap_or(false), device.global_mem_size().unwrap_or(0));
             if best.as_ref().map_or(true, |(s, _)| score > *s) {
                 best = Some((score, device));
             }
@@ -263,7 +285,7 @@ impl Gpu {
         let list = cl(unsafe { Buffer::<u32>::create(&context, CL_MEM_READ_WRITE, PACKED_LEN, ptr::null_mut()) })?;
 
         // Work groups of 128 suit the kernel; older drivers need the batch to be a multiple of it.
-        let local = device.max_work_group_size().unwrap_or(1).clamp(1, 128);
+        let local = grind.get_work_group_size(device.id()).unwrap_or(1).clamp(1, 128);
         let local = if local.is_power_of_two() { local } else { local.next_power_of_two() / 2 };
 
         let gpu = Self {
@@ -558,6 +580,15 @@ impl Gpu {
         Ok(())
     }
 
+    /// Brings the card's copy of the lookup table up to date where words were ticked off
+    /// (`Words::strike`), without sending the whole table again.
+    pub fn patch_list(&mut self, packed: &Packed, places: &[usize]) -> Result<(), String> {
+        for &at in places {
+            cl(unsafe { self.queue.enqueue_write_buffer(&mut self.list, CL_BLOCKING, at * 4, &packed.data[at..at + 4], &[]) })?;
+        }
+        Ok(())
+    }
+
     /// Overwrites the batch key and the match rows on the card with zeros, as well as it can.
     /// `batch` does this itself when it succeeds; this is for a card that failed halfway.
     pub fn wipe(&mut self) {
@@ -571,7 +602,7 @@ impl Gpu {
 
     /// Makes and checks one batch of keys. Returns how many were tried and the seeds whose
     /// address the card says matched.
-    pub fn batch(&mut self) -> Result<(u64, Vec<Seed>), String> {
+    pub fn batch(&mut self) -> Result<(u64, Vec<Seed>), Trouble> {
         self.tune_step();
         // While the two builds are being timed they take turns, batch by batch. Both do real
         // hunting, so the timing costs the hunt nothing.
@@ -629,14 +660,14 @@ impl Gpu {
             for row in rows.chunks_exact(MATCH_STRIDE) {
                 let at = u64::from_le_bytes(row[MATCH_AT..MATCH_AT + 8].try_into().expect("8 bytes"));
                 if at >= total {
-                    return Err("the graphics card reported a seed from outside the batch".into());
+                    return Err(Trouble::Lied("the graphics card reported a seed from outside the batch".into()));
                 }
                 let mut seed = Zeroizing::new([0u8; 32]);
                 let mut stream = ChaCha20::new((&*base).into(), &[0u8; 12].into());
                 stream.try_seek(at * 32).map_err(|_| "the batch is too big for its seed stream".to_string())?;
                 stream.apply_keystream(&mut seed[..]);
                 if seed[..] != row[..32] {
-                    return Err("the graphics card reported a seed that is not from this batch's key".into());
+                    return Err(Trouble::Lied("the graphics card reported a seed that is not from this batch's key".into()));
                 }
                 seeds.push(seed);
             }
@@ -785,7 +816,15 @@ mod tests {
     use crate::list::Words;
     use crate::pattern::ALPHABET;
 
-    /// Needs a real graphics card, so it only runs when asked for: `cargo test -- --ignored --nocapture`.
+    #[test]
+    fn a_real_card_beats_a_built_in_one() {
+        const GB: u64 = 1 << 30;
+        // A Ryzen's graphics that reports half of 64 GB of PC memory, next to an 8 GB card.
+        assert!(score(false, 8 * GB) > score(true, 32 * GB));
+        assert!(score(false, 16 * GB) > score(false, 8 * GB));
+        assert!(score(true, 16 * GB) > score(true, 8 * GB));
+    }
+
     /// The card's record is found by card and driver, takes the user's answers, and a file
     /// written before those answers existed still reads.
     #[test]
@@ -879,6 +918,8 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    // The tests marked `ignore` need a real graphics card, so they only run when asked for:
+    // `cargo test --release -- --ignored --nocapture`.
     #[test]
     #[ignore]
     fn card_agrees_with_the_cpu_and_finds_matches() {
