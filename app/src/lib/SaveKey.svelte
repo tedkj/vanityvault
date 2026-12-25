@@ -29,7 +29,12 @@
     <h1 id="save-t">Your {newKey.renewed ? 'new ' : ''}{name} recovery <em class="s grad">key.</em></h1>
     <p class="lead">
       If you forget your {name} password, this is the only other way in. It's not the same as your {newKey.kind === 'vault' ? 'VanityCloud' : 'vault'} recovery key. It's shown this one
-      time only, so print it or write it down. If you lose it, you can make a new one {newKey.kind === 'vault' ? 'in the Vault' : 'in the Backup tab'}, as long as you still know the password.{newKey.renewed ? ' The old one no longer works: throw it away.' : ''}
+      time only, so print it or write it down. If you lose it, you can make a new one {newKey.kind === 'vault' ? 'in the Vault' : 'in the Backup tab'}, as long as you still know the password.
+      {#if newKey.renewed && newKey.kind === 'vault'}
+        The old recovery key still opens older copies of the vault file. Keep it safe if you need those copies.
+      {:else if newKey.renewed}
+        The old recovery key no longer works for this account.
+      {/if}
     </p>
     <KeyCard kind={newKey.kind} value={newKey.value} username={newKey.username} />
     <label class="tick"><input type="checkbox" bind:checked={saved} /> I have saved my {newKey.renewed ? 'new ' : ''}{name} recovery key</label>

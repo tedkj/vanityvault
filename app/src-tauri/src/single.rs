@@ -117,8 +117,7 @@ mod tests {
     #[test]
     fn a_second_claim_is_refused_while_the_first_is_held() {
         // Another running copy of the app (or of these tests) may already hold the name.
-        let Some(first) = super::claim() else { return };
+        let Some(_first) = super::claim() else { return };
         assert!(super::claim().is_none());
-        drop(first);
     }
 }

@@ -12,7 +12,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::SigningKey;
@@ -24,7 +24,7 @@ use zeroize::Zeroizing;
 
 use crate::backup::SharedBackup;
 use crate::gpu::{self, Gpu, Trouble, Tuned};
-use crate::list::{Packed, Words};
+use crate::list::{Packed, Taken, Words};
 use crate::pattern::Pattern;
 use crate::vault::{self, Entry, EntryView, Opened, Strength, Vault};
 use crate::Held;
@@ -92,9 +92,47 @@ struct List {
 struct Live {
     words: Words,
     table: Arc<Packed>,
+    /// Count addresses, even when one ticks off several words.
+    finds: u64,
     /// Every place in the table that has changed since the hunt began, in order. `version` is
     /// how many there are, so an engine that has seen some knows which ones are new to it.
     changed: Vec<usize>,
+}
+
+impl List {
+    fn new(words: Words) -> Self {
+        let table = Arc::new(words.pack());
+        let live = Live { words, table, finds: 0, changed: Vec::new() };
+        Self { state: Mutex::new(live), version: AtomicU64::new(0) }
+    }
+
+    /// The count and the remaining odds advance together, even with several CPU workers.
+    fn take(&self, address: &[u8]) -> Option<Taken> {
+        let mut state = self.state.held();
+        let live = &mut *state;
+        let taken = live.words.take(address)?;
+        if taken.fresh {
+            let places = live.words.strike(&taken, Arc::make_mut(&mut live.table));
+            live.changed.extend(places);
+            live.finds += 1;
+            self.version.store(live.changed.len() as u64, Ordering::SeqCst);
+        }
+        Some(taken)
+    }
+
+    fn progress(&self) -> (u64, f64) {
+        let live = self.state.held();
+        (live.finds, live.words.mean_tries())
+    }
+
+    /// Every find must have reached the vault and been reported before the summary.
+    fn final_count(&self, workers: usize) -> Option<u64> {
+        if workers != 0 {
+            return None;
+        }
+        let live = self.state.held();
+        live.words.done().then_some(live.finds)
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -225,6 +263,19 @@ fn give_up(failures: &mut Vec<Instant>, now: Instant) -> bool {
     failures.len() >= MAX_FAILURES
 }
 
+/// A replacement hunt may already hold the card when an older worker wakes up. That worker
+/// must retire promptly so the old reporter can flush its last finds.
+fn claim_card<'a, T>(gpu: &'a Mutex<T>, run: &AtomicBool) -> Option<MutexGuard<'a, T>> {
+    while run.load(Ordering::SeqCst) {
+        match gpu.try_lock() {
+            Ok(slot) => return Some(slot),
+            Err(TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    None
+}
+
 /// Opens the card, checks it and gives it the build it runs fastest. A driver that crashes
 /// instead of reporting an error must not take the app with it.
 fn open_card(app: &AppHandle) -> Result<(Gpu, Card), String> {
@@ -268,19 +319,15 @@ fn lock_due(open: bool, idle: Duration) -> bool {
 fn lock_all(app: &AppHandle) -> Result<(), String> {
     let engine = app.state::<Engine>();
     let ask = app.state::<crate::backup::SharedAsk>();
-    let (locked, still_open) = {
+    let (locked, still_open, _closing) = {
         let shared = app.state::<SharedVault>();
         let mut vault = shared.held();
         let locked = if engine.hunting() { vault.lock_for_hunt() } else { vault.lock() };
         let still_open = vault.status() == "open";
-        if !still_open {
-            // A Send window that is waiting for an answer holds the backup: it is answered
-            // "don't send", so the rest of the lock never waits behind it, and from here on
-            // nothing more is asked or sent. Done under the vault lock, so an unlock that was
-            // just finishing can't cross it.
-            ask.close();
-        }
-        (locked, still_open)
+        // Cancel pending prompts under the vault mutex. Even a quick unlock
+        // cannot resume the old backup while forget() waits for the network.
+        let closing = (!still_open).then(|| ask.close());
+        (locked, still_open, closing)
     };
     if still_open {
         // Not locked: nothing was cancelled. The window says why, since the idle lock has no
@@ -416,7 +463,6 @@ struct Hunt {
     id: u64,
     pat: Option<Arc<Pattern>>,
     list: Option<Arc<List>>,
-    finds: Arc<AtomicU64>,
     run: Arc<AtomicBool>,
     /// The main pattern's key has been found. Apart from `run`: a key that turns up in the last
     /// batch after Stop is still the key the user was after, and is kept.
@@ -469,20 +515,11 @@ impl Hunt {
             return true;
         }
         let Some(list) = &self.list else { return false };
-        let mut state = list.state.held();
-        let Some(taken) = state.words.take(&buf[..n]) else { return false };
+        let Some(taken) = list.take(&buf[..n]) else { return false };
         if taken.fresh {
-            let live = &mut *state;
-            let places = live.words.strike(&taken, Arc::make_mut(&mut live.table));
-            live.changed.extend(places);
-            list.version.store(live.changed.len() as u64, Ordering::SeqCst);
-            let finished = self.pat.is_none() && live.words.done();
-            drop(state);
-            self.finds.fetch_add(1, Ordering::Relaxed);
             self.keep("hunt-find", address, seed, taken.start_len, taken.end_len);
-            // Nothing left to look for.
-            if finished && self.run.swap(false, Ordering::SeqCst) {
-                let _ = self.app.emit("hunt-end", json!({ "hunt": self.id, "finds": self.finds.load(Ordering::Relaxed) }));
+            if self.pat.is_none() && list.state.held().words.done() {
+                self.run.store(false, Ordering::SeqCst);
             }
         }
         true
@@ -500,14 +537,15 @@ impl Hunt {
             // A find that could not be written is not lost: it is held in memory.
             (saved, vault.unwritten())
         };
+        let (finds, list_mean) = self.list.as_ref().map_or((0, 0.0), |list| list.progress());
         let hit = Hit {
             hunt: self.id,
             entry: view,
             saved: saved.is_ok(),
             waiting: saved.is_err() && unwritten,
             error: saved.err().unwrap_or_default(),
-            finds: self.finds.load(Ordering::Relaxed),
-            list_mean: self.list.as_ref().map_or(0.0, |l| l.state.held().words.mean_tries()),
+            finds,
+            list_mean,
         };
         let _ = self.app.emit(event, hit);
     }
@@ -525,18 +563,26 @@ impl Hunt {
         Some((live.table.clone(), changed))
     }
 
-    fn on_cpu(&self) {
+    /// Each group gets its own stop flag. A driver error just after a handoff can switch the
+    /// hunt back to CPU before the old workers have checked their flags.
+    fn on_cpu(&self) -> Arc<AtomicBool> {
         self.on_gpu.store(false, Ordering::Relaxed);
+        let active = Arc::new(AtomicBool::new(true));
         for _ in 0..threads() {
-            self.go(Hunt::cpu_worker);
+            if !self.run.load(Ordering::Relaxed) {
+                break;
+            }
+            let active = active.clone();
+            self.go(move |hunt| hunt.cpu_worker(&active));
         }
+        active
     }
 
     /// One fresh draw from the operating system's random source per key.
-    fn cpu_worker(self) {
+    fn cpu_worker(self, active: &AtomicBool) {
         let (mut seen, mut table) = (u64::MAX, None);
         let mut buf = [0u8; 44];
-        while self.run.load(Ordering::Relaxed) && !self.on_gpu.load(Ordering::Relaxed) {
+        while self.run.load(Ordering::Relaxed) && active.load(Ordering::Relaxed) {
             if let Some((newer, _)) = self.newer_table(&mut seen) {
                 table = Some(newer);
             }
@@ -558,7 +604,7 @@ impl Hunt {
     /// A card that reported something untrue is dropped until the app restarts. One whose driver
     /// failed is set up again, checks and all, and the hunt moves back to it.
     fn on_card(self, gpu: Arc<Mutex<Option<Gpu>>>, card: Arc<Mutex<Card>>) {
-        let mut slot = gpu.held();
+        let Some(mut slot) = claim_card(&gpu, &self.run) else { return };
         // A panic in the middle of a batch counts as a driver that failed: its batch key is
         // wiped below like any other failure's.
         let end = match slot.as_mut() {
@@ -567,8 +613,8 @@ impl Hunt {
             // Another hunt met the failure first: the card is being set up again, or is gone.
             None => {
                 drop(slot);
-                self.on_cpu();
-                return self.move_to_card_when_ready(gpu, card);
+                let active = self.on_cpu();
+                return self.move_to_card_when_ready(gpu, card, active);
             }
         };
         let Err(trouble) = end else { return };
@@ -577,26 +623,27 @@ impl Hunt {
             g.wipe();
         }
         *slot = None;
-        drop(slot);
         let engine = self.app.state::<Engine>();
         let gone = matches!(trouble, Trouble::Lied(_)) || give_up(&mut engine.failures.held(), Instant::now());
         let now = Card { state: if gone { "none" } else { "restarting" }, ..Card::default() };
         *card.held() = now.clone();
+        drop(slot);
         let _ = self.app.emit("engine-about", about_now(now));
-        self.on_cpu();
+        let active = self.on_cpu();
         if !gone {
             reopen(self.app.clone(), gpu.clone(), card.clone());
-            self.move_to_card_when_ready(gpu, card);
+            self.move_to_card_when_ready(gpu, card, active);
         }
     }
 
     /// For a hunt that began on the processor while the graphics card was still being set up:
     /// hands the hunt over as soon as the card is ready. The processor threads stop by themselves.
-    fn move_to_card_when_ready(self, gpu: Arc<Mutex<Option<Gpu>>>, card: Arc<Mutex<Card>>) {
+    fn move_to_card_when_ready(self, gpu: Arc<Mutex<Option<Gpu>>>, card: Arc<Mutex<Card>>, active: Arc<AtomicBool>) {
         while self.run.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(500));
             let state = card.held().state;
             if state == "ready" {
+                active.store(false, Ordering::Relaxed);
                 self.on_gpu.store(true, Ordering::Relaxed);
                 return self.on_card(gpu, card);
             }
@@ -668,6 +715,10 @@ impl Hunt {
                     let tick = Tick { hunt: self.id, tried: self.tried.load(Ordering::Relaxed), rate: 0.0, elapsed_ms: t0.elapsed().as_millis() as u64, gpu: false, vault_error };
                     let _ = self.app.emit("hunt-tick", tick);
                 }
+                // A worker can finish the last word before another has reported an earlier one.
+                // Only the reporter sees the whole list after all the workers have finished.
+                let complete = self.list.as_ref().filter(|_| self.pat.is_none())
+                    .and_then(|list| list.final_count(self.own.load(Ordering::SeqCst)));
                 // However the hunt ended (found, list done, stopped from the lock screen or by a
                 // lock, a thread that died), the window hears that it is over. Unless a new hunt
                 // has started since: the window shows that one, and it is not over. The check
@@ -675,6 +726,9 @@ impl Hunt {
                 let engine = self.app.state::<Engine>();
                 let current = engine.run.held();
                 if !current.as_ref().is_some_and(|run| !Arc::ptr_eq(run, &self.run)) {
+                    if let Some(finds) = complete {
+                        let _ = self.app.emit("hunt-end", json!({ "hunt": self.id, "finds": finds }));
+                    }
                     let _ = self.app.emit("hunt-over", self.id);
                 }
                 break;
@@ -804,11 +858,7 @@ pub fn hunt_start(
         id: hunt,
         won: Arc::default(),
         pat: pat.map(Arc::new),
-        list: words.map(|w| {
-            let table = Arc::new(w.pack());
-            Arc::new(List { state: Mutex::new(Live { words: w, table, changed: Vec::new() }), version: AtomicU64::new(0) })
-        }),
-        finds: Arc::default(),
+        list: words.map(|w| Arc::new(List::new(w))),
         run,
         tried: Arc::default(),
         on_gpu: Arc::new(AtomicBool::new(on_gpu)),
@@ -821,9 +871,9 @@ pub fn hunt_start(
     if on_gpu {
         hunt.go(move |hunt| hunt.on_card(gpu, card));
     } else {
-        hunt.on_cpu();
+        let active = hunt.on_cpu();
         if state == "starting" || state == "restarting" {
-            hunt.go(move |hunt| hunt.move_to_card_when_ready(gpu, card));
+            hunt.go(move |hunt| hunt.move_to_card_when_ready(gpu, card, active));
         }
     }
     std::thread::spawn(move || hunt.reporter());
@@ -933,9 +983,19 @@ pub fn vault_destroy(
     vault.held().check(&password)?;
     engine.stop();
     // Nothing more is asked or sent, and a Send window that is open is answered "don't send".
-    ask.close();
+    let _closing = ask.close();
     backup.held().forget();
-    vault.held().destroy(&password)
+    finish_destroy(&mut vault.held(), &ask, &password)
+}
+
+/// Reopen requests only if deletion failed and the vault is still open. The caller keeps the
+/// vault mutex throughout so a simultaneous lock cannot leave the gate open by mistake.
+fn finish_destroy(vault: &mut Vault, ask: &crate::backup::Ask, password: &str) -> Result<(), String> {
+    let result = vault.destroy(password);
+    if result.is_err() && vault.status() == "open" {
+        ask.reopen();
+    }
+    result
 }
 
 /// For someone who can open the vault no more: moves its file aside, so a new vault can be made.
@@ -1015,6 +1075,61 @@ pub fn vault_delete(vault: State<SharedVault>, backup: State<SharedBackup>, addr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_summary_waits_for_the_last_worker_and_counts_addresses() {
+        let list = List::new(Words::parse("abc abcde xyz", false).unwrap());
+        assert!(list.final_count(0).is_none());
+        assert!(list.take(b"abcde123xyz").unwrap().fresh);
+        assert!(!list.take(b"abcde456xyz").unwrap().fresh);
+        let (finds, mean) = list.progress();
+        assert_eq!(finds, 1);
+        assert!(mean > 0.0);
+        assert!(list.take(b"xyz123abcde").unwrap().fresh);
+        assert!(list.take(b"xyz123abc").unwrap().fresh);
+        assert_eq!(list.progress(), (3, 0.0));
+        assert_eq!(list.final_count(1), None);
+        assert_eq!(list.final_count(0), Some(3));
+    }
+
+    #[test]
+    fn stopped_hunt_does_not_wait_for_another_hunts_card() {
+        let slot = Arc::new(Mutex::new(()));
+        let busy = slot.held();
+        let run = Arc::new(AtomicBool::new(true));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = {
+            let (slot, run) = (slot.clone(), run.clone());
+            std::thread::spawn(move || tx.send(claim_card(&slot, &run).is_none()).unwrap())
+        };
+        run.store(false, Ordering::SeqCst);
+        assert!(rx.recv_timeout(Duration::from_secs(3)).unwrap());
+        drop(busy);
+        worker.join().unwrap();
+        assert!(claim_card(&slot, &run).is_none());
+        assert!(claim_card(&slot, &AtomicBool::new(true)).is_some());
+    }
+
+    #[test]
+    fn failed_destroy_reopens_requests_only_while_the_vault_is_open() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-vaults");
+        let path = dir.join(format!("engine-destroy-{}-{}.json", std::process::id(), now_ms()));
+        let mut vault = Vault::new(path.clone());
+        let ask = crate::backup::Ask::default();
+        let password = "plum-Trombone-41-glacier-kite";
+        vault.create(password, vault::Kdf { m_kib: 64, t: 1, p: 1 }).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"changed").unwrap();
+        assert!(finish_destroy(&mut vault, &ask, password).is_err());
+        assert!(ask.is_open());
+        std::fs::write(&path, bytes).unwrap();
+        vault.lock().unwrap();
+        drop(ask.close());
+        assert!(finish_destroy(&mut vault, &ask, "wrong").is_err());
+        assert!(!ask.is_open());
+        finish_destroy(&mut vault, &ask, password).unwrap();
+        assert!(!ask.is_open());
+    }
 
     #[test]
     fn all_zero_seed_gives_the_known_public_key() {

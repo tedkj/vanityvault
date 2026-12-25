@@ -27,6 +27,7 @@
   let recoveryOut = $state('');
   let saved = $state(false);
   let busy = $state(false);
+  let locking = $state(false);
   let err = $state('');
   let strength = $state<Strength>({ score: 0, ok: false, hint: '' });
 
@@ -40,6 +41,7 @@
     const p = password;
     if (!setting) return;
     let live = true;
+    strength = { score: 0, ok: false, hint: '' };
     engine.passwordCheck(p).then((s) => live && (strength = s));
     return () => (live = false);
   });
@@ -63,7 +65,7 @@
         if (found === 'open') onOpen();
         else mode = 'notice';
       }
-      password = confirm = '';
+      password = confirm = recoveryIn = '';
     } catch (e) {
       err = String(e);
     }
@@ -71,20 +73,32 @@
   }
   function swap(m: typeof mode) {
     mode = m;
-    password = confirm = err = '';
+    password = confirm = recoveryIn = err = '';
   }
-  // The warning's other answer: lock the vault again and leave the file as it is.
+  // A failed write can leave the vault open. Keep the warning and the retry button in that case.
   async function back() {
-    // The vault is locked either way. An error only says what else went wrong (a hunt that had to stop).
-    const why = await engine.lock().then(() => '', (e) => String(e));
-    swap('unlock');
-    err = why;
+    if (busy) return;
+    locking = busy = true;
+    try {
+      await engine.lock();
+      swap('unlock');
+    } catch (e) {
+      if ((await engine.status().catch(() => 'open')) !== 'open') swap('unlock');
+      err = String(e);
+    } finally {
+      locking = busy = false;
+    }
   }
   // The core locked the vault by itself while a warning was up: "Open anyway" would only fail,
   // so the screen goes back to asking for the password.
   $effect(() =>
     engine.onLocked(() => {
       if (mode === 'notice') swap('unlock');
+    }),
+  );
+  $effect(() =>
+    engine.onLockFailed((why) => {
+      if (mode === 'notice') err = why;
     }),
   );
   // The recovery key is on screen and has not been saved yet. It is shown this once only, so the
@@ -175,7 +189,16 @@
       <p class="lead">Type the vault recovery key you saved when you made the vault, then choose a new vault password.</p>
       <span class="kt vault fld">Vault recovery key</span>
       <!-- svelte-ignore a11y_autofocus -->
-      <input class="in mono" bind:value={recoveryIn} placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX" spellcheck="false" autocomplete="off" autofocus />
+      <input
+        class="in mono"
+        bind:value={recoveryIn}
+        placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX"
+        spellcheck="false"
+        autocomplete="off"
+        oncopy={(e) => e.preventDefault()}
+        oncut={(e) => e.preventDefault()}
+        autofocus
+      />
     {/if}
 
     {#if mode !== 'recovery' && mode !== 'notice' && mode !== 'aside'}
@@ -202,7 +225,7 @@
     {#if err}<div class="hint bad" role="alert">{err}</div>{/if}
 
     <button class="btn pri" disabled={!ready || busy} onclick={go}>
-      {#if busy}{mode === 'unlock' ? 'Unlocking' : mode === 'notice' ? 'Opening' : mode === 'aside' ? 'Setting it aside' : 'Locking it in'}<span class="dots"></span>
+      {#if busy}{locking ? 'Locking' : mode === 'unlock' ? 'Unlocking' : mode === 'notice' ? 'Opening' : mode === 'aside' ? 'Setting it aside' : 'Locking it in'}<span class="dots"></span>
       {:else if mode === 'notice'}Open anyway
       {:else if mode === 'aside'}Set it aside and start new
       {:else if mode === 'password'}Create vault
@@ -211,13 +234,13 @@
       {:else}Set new password{/if}
     </button>
 
-    {#if mode === 'unlock'}<button class="link" onclick={() => swap('forgot')}>Forgot it? Use your vault recovery key</button>{/if}
+    {#if mode === 'unlock'}<button class="link" disabled={busy} onclick={() => swap('forgot')}>Forgot it? Use your vault recovery key</button>{/if}
     {#if mode === 'forgot'}
-      <button class="link" onclick={() => swap('unlock')}>Back to password</button>
-      <button class="link" onclick={() => swap('aside')}>Lost both? Start a new vault</button>
+      <button class="link" disabled={busy} onclick={() => swap('unlock')}>Back to password</button>
+      <button class="link" disabled={busy} onclick={() => swap('aside')}>Lost both? Start a new vault</button>
     {/if}
-    {#if mode === 'aside'}<button class="link" onclick={() => swap('forgot')}>Go back</button>{/if}
-    {#if mode === 'notice'}<button class="link" onclick={back}>Lock it again</button>{/if}
+    {#if mode === 'aside'}<button class="link" disabled={busy} onclick={() => swap('forgot')}>Go back</button>{/if}
+    {#if mode === 'notice'}<button class="link" disabled={busy} onclick={back}>Lock it again</button>{/if}
   </div>
 </div>
 

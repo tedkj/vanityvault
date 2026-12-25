@@ -35,32 +35,62 @@ export const cloud = $state({
 // apart from every screen, and from `reset`: it is shown once, so nothing else may take it away.
 export const newKey = $state({ value: '', username: '', kind: 'cloud' as 'vault' | 'cloud', renewed: false });
 
+// A delayed status/listing from a previous unlock must never fill the next account's screen.
+// Within one session only the newest request of each kind may update its result.
+let session = 0;
+let statusRequest = 0;
+let listRequest = 0;
+export const backupSession = () => session;
+
+function clearListing() {
+  ++listRequest;
+  cloud.remote = [];
+  cloud.unreadable = 0;
+  cloud.loaded = false;
+}
+
 export async function sync() {
+  const request = ++statusRequest;
   const s = await engine.backupStatus();
+  if (request !== statusRequest) return;
   if (cloud.signedIn && !s.signedIn) cloud.ended = cloud.username;
-  // Signed in again: the failures from before are history.
-  if (s.signedIn && !cloud.signedIn) cloud.ended = cloud.autoErr = cloud.err = '';
+  if (cloud.signedIn !== s.signedIn || cloud.username !== s.username) {
+    ++session;
+    clearListing();
+    cloud.busy = cloud.note = cloud.autoErr = cloud.err = '';
+    if (s.signedIn) cloud.ended = '';
+  }
   cloud.signedIn = s.signedIn;
   cloud.username = s.username;
   cloud.remembered = s.remembered;
   cloud.marked = s.marked;
-  if (!s.signedIn) {
-    cloud.remote = [];
-    cloud.unreadable = 0;
-    cloud.loaded = false;
-  }
 }
 
 export async function load() {
-  const l = await engine.backupList();
-  cloud.remote = l.entries;
-  cloud.unreadable = l.unreadable;
-  cloud.loaded = true;
+  if (!cloud.signedIn) return;
+  const request = ++listRequest;
+  try {
+    const l = await engine.backupList();
+    if (request !== listRequest || !cloud.signedIn) return;
+    cloud.remote = l.entries;
+    cloud.unreadable = l.unreadable;
+    cloud.loaded = true;
+  } catch (e) {
+    if (request !== listRequest) return;
+    clearListing();
+    const failed = listRequest;
+    // A failed listing can also mean that the server ended the session.
+    await sync().catch(() => {});
+    if (failed === listRequest) throw e;
+  }
 }
 
 /** Signed out by the app (vault locked or deleted): forget what was shown. */
 export function reset() {
-  Object.assign(cloud, { signedIn: false, username: '', remembered: '', marked: true, remote: [], unreadable: 0, loaded: false, busy: '', err: '', note: '', autoErr: '', ended: '' });
+  ++session;
+  ++statusRequest;
+  clearListing();
+  Object.assign(cloud, { signedIn: false, username: '', remembered: '', marked: true, busy: '', err: '', note: '', autoErr: '', ended: '' });
 }
 
 const keys = (n: number) => `${n.toLocaleString('en-US')} ${n === 1 ? 'key' : 'keys'}`;
@@ -68,40 +98,45 @@ const keys = (n: number) => `${n.toLocaleString('en-US')} ${n === 1 ? 'key' : 'k
 /** Runs one key action at a time. On a failure, even a "Don't send" halfway through a big job,
  *  the list is fetched again, since the batches before it are stored. Returns whether it worked. */
 async function run(what: string, fn: () => Promise<string>): Promise<boolean> {
-  if (cloud.busy) return false;
+  if (cloud.busy || !cloud.signedIn) return false;
+  const current = session;
   cloud.busy = what;
   cloud.err = cloud.note = '';
-  let ok = false;
   try {
-    cloud.note = await fn();
-    ok = true;
+    const note = await fn();
+    if (current !== session) return false;
+    if (what !== 'restore') await load();
+    if (current !== session) return false;
+    cloud.note = note;
+    return true;
   } catch (e) {
+    if (current !== session) return false;
     cloud.err = String(e);
     await sync().catch(() => {});
-    if (cloud.signedIn) await load().catch(() => {});
+    if (current === session && cloud.signedIn) await load().catch(() => {});
+    return false;
+  } finally {
+    if (current === session) cloud.busy = '';
   }
-  cloud.busy = '';
-  return ok;
 }
 
 export const upload = (addresses: string[]) =>
   run('upload', async () => {
     const n = await engine.backupUpload(addresses);
-    await load();
     return `${keys(n)} locked and stored in VanityCloud.`;
   });
 
 export const restore = (addresses: string[], onChanged: () => void) =>
   run('restore', async () => {
+    const current = session;
     const n = await engine.backupRestore(addresses);
-    onChanged();
+    if (current === session) onChanged();
     return `${keys(n)} restored to the vault on this PC.`;
   });
 
 export const drop = (addresses: string[], password: string) =>
   run('remove', async () => {
     await engine.backupRemove(addresses, password);
-    await load();
     // Keys that stay on this PC are left alone by automatic backup from here on.
     return prefs.autoBackup ? 'Removed from VanityCloud. Automatic backup on this PC will not send them again: only backing one up yourself does.' : 'Removed from VanityCloud.';
   });

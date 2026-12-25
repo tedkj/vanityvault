@@ -40,11 +40,13 @@
   // A plain set, replaced as a whole: ticking 10,000 keys one by one took half a minute.
   let picked = $state.raw(new Set<string>());
   function pick(addresses: string[], yes: boolean) {
+    // A confirmation only applies to the selection that was on screen when it opened.
+    askBulk('');
     const next = new Set(picked);
     for (const a of addresses) yes ? next.add(a) : next.delete(a);
     picked = next;
   }
-  const pickNone = () => ((picked = new Set()), (bulkAsk = ''));
+  const pickNone = () => ((picked = new Set()), askBulk(''));
   // The address of the row a VanityCloud action was started from, so its error shows there.
   let acted = $state('');
   const act = (address: string, fn: () => void) => ((acted = address), fn());
@@ -57,16 +59,23 @@
   let bulkAsk = $state<'' | 'delete' | 'drop'>('');
   // Deleting or removing keys takes the vault password, checked in the core.
   let bulkPw = $state('');
-  const addrs = (list: Entry[]) => list.map((e) => e.address);
-  function unpick(list: Entry[]) {
-    pick(addrs(list), false);
-    bulkAsk = '';
-    bulkPw = '';
+  let bulkErr = $state('');
+  let deleting = $state(false);
+  const keyBusy = $derived(deleting || !!cloud.busy);
+  function askBulk(kind: typeof bulkAsk) {
+    if (kind) close();
+    bulkAsk = kind;
+    bulkPw = bulkErr = '';
   }
+  const addrs = (list: Entry[]) => list.map((e) => e.address);
   /** A cloud action on picked keys. The list is taken when clicked, and unpicked only if it worked. */
   async function bulk(list: Entry[], fn: (addresses: string[]) => Promise<boolean>) {
+    if (keyBusy) return;
     acted = '';
-    if (await fn(addrs(list))) unpick(list);
+    const addresses = addrs(list);
+    const result = fn(addresses);
+    askBulk('');
+    if (await result) pick(addresses, false);
   }
   // "A copy stays in VanityCloud" comes from the last listing, which another PC may have
   // changed since. So the core asks VanityCloud again before it deletes a key with that promise.
@@ -75,21 +84,25 @@
   const promised = (addresses: string[]) => addresses.filter((a) => there.has(a));
   async function recheck() {
     await sync().catch(() => {});
-    if (cloud.signedIn) await load().catch(() => (cloud.loaded = false));
+    if (cloud.signedIn) await load().catch(() => {});
   }
-  let bulkErr = $state('');
   async function deleteLocal(list: Entry[]) {
+    if (keyBusy || !bulkPw || !list.length) return;
+    deleting = true;
     bulkErr = '';
-    const backed = promised(addrs(list));
+    const addresses = addrs(list);
+    const backed = promised(addresses);
     try {
-      await engine.remove(addrs(list), bulkPw, backed);
-      unpick(list);
+      await engine.remove(addresses, bulkPw, backed);
+      pick(addresses, false);
       onChanged();
     } catch (e) {
       bulkErr = String(e);
       // The question may read differently after the recheck: the password is typed again for it.
       bulkPw = '';
       if (backed.length) await recheck();
+    } finally {
+      deleting = false;
     }
   }
 
@@ -168,6 +181,11 @@
     close();
     open = { address, kind: 'ask', text: want };
   }
+  function confirmRemoval(address: string, kind: 'drop' | 'delete') {
+    askBulk('');
+    close();
+    open = { address, kind, text: '' };
+  }
   // The core checks the password before it hands out anything.
   async function reveal(address: string, want: string) {
     if (!pw || askBusy) return;
@@ -189,16 +207,23 @@
     askBusy = false;
   }
   async function remove(address: string) {
+    if (keyBusy || !pw) return;
+    deleting = true;
     const backed = promised([address]);
+    const mine = turn;
     try {
       await engine.remove([address], pw, backed);
       pick([address], false);
-      close();
+      if (mine === turn) close();
       onChanged();
     } catch (e) {
-      open = { address, kind: 'error', text: String(e) };
-      pw = '';
+      if (mine === turn) {
+        open = { address, kind: 'error', text: String(e) };
+        pw = '';
+      }
       if (backed.length) await recheck();
+    } finally {
+      deleting = false;
     }
   }
   const when = (ms: number) => new Date(ms).toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
@@ -208,8 +233,16 @@
   <div class="label">Vault</div>
   <h1>Your <em class="s">keys.</em></h1>
 
+  {#if cloud.signedIn && !cloud.loaded}
+    <div class="cloud">
+      <span class="label">VanityCloud</span>
+      <span class="sum">Backup list unavailable. Only keys on this PC are shown.</span>
+      <span class="bulk"><button class="btn sm pri" onclick={onBackup}>Check backup</button></span>
+    </div>
+    {#if cloud.err || cloud.autoErr}<div class="hint bad" role="alert">{cloud.err || cloud.autoErr}</div>{/if}
+  {/if}
   {#if all.length === 0}
-    <p class="lead">Nothing here yet. Every address you find is locked in here automatically.</p>
+    <p class="lead">{cloud.signedIn && !cloud.loaded ? 'No keys on this PC.' : 'Nothing here yet. Every address you find is locked in here automatically.'}</p>
     <button class="btn pri" style="margin-top:28px" onclick={onHunt}>Start a hunt</button>
   {:else}
     <p class="lead">Stored on this PC in one encrypted file. To use an address in a wallet, show its secret key or save its key file.</p>
@@ -219,12 +252,12 @@
         <span class="sum mono">{(all.length - toUpload.length).toLocaleString('en-US')} of {keys(all.length)} backed up</span>
         <span class="bulk">
           {#if toUpload.length && toUpload.length <= room}
-            <button class="btn sm pri" disabled={!!cloud.busy} onclick={() => act('', () => upload(addrs(toUpload)))}>
+            <button class="btn sm pri" disabled={keyBusy} onclick={() => act('', () => upload(addrs(toUpload)))}>
               {#if cloud.busy === 'upload'}Backing up<span class="dots"></span>{:else}Back up {keys(toUpload.length)}{/if}
             </button>
           {/if}
           {#if toRestore.length}
-            <button class="btn sm" disabled={!!cloud.busy} onclick={() => act('', () => restore(addrs(toRestore), onChanged))}>
+            <button class="btn sm" disabled={keyBusy} onclick={() => act('', () => restore(addrs(toRestore), onChanged))}>
               {#if cloud.busy === 'restore'}Restoring<span class="dots"></span>{:else}Restore {keys(toRestore.length)} to this PC{/if}
             </button>
           {/if}
@@ -253,7 +286,7 @@
         <span class="bulk"><button class="btn sm pri" onclick={onBackup}>Sign in again</button></span>
       </div>
     {/if}
-    {#if all.length > 1}
+    {#if all.length > 1 || filtered}
       <div class="sort">
         <span class="label">Sort</span>
         <div class="seg">
@@ -279,10 +312,10 @@
         </select>
         <span class="picks">
           {#if filtered}<span class="count mono">{shown.length} of {all.length}</span>{/if}
-          <button class="pickall" disabled={!shown.length} onclick={() => pick(addrs(shown), true)}
+          <button class="pickall" disabled={!shown.length || deleting} onclick={() => pick(addrs(shown), true)}
             >Pick {shown.length === all.length ? 'all' : 'all shown'}</button
           >
-          {#if picked.size}<button class="pickall" onclick={pickNone}>Pick none</button>{/if}
+          {#if picked.size}<button class="pickall" disabled={deleting} onclick={pickNone}>Pick none</button>{/if}
         </span>
       </div>
     {/if}
@@ -297,6 +330,7 @@
             <input
               type="checkbox"
               class="pick"
+              disabled={deleting}
               aria-label="Pick this key"
               checked={picked.has(e.address)}
               onchange={(ev) => pick([e.address], ev.currentTarget.checked)}
@@ -316,15 +350,13 @@
                 <button onclick={() => ask(e.address, 'saved')}>save key file</button>
                 <button onclick={() => (close(), (jupiter = e))}><img class="jup" src={jupLogo} alt="" />use in Jupiter Wallet</button>
               {:else}
-                <button disabled={!!cloud.busy} onclick={() => act(e.address, () => restore([e.address], onChanged))}>restore to this PC</button>
+                <button disabled={keyBusy} onclick={() => act(e.address, () => restore([e.address], onChanged))}>restore to this PC</button>
               {/if}
-              {#if on && onPc && !inCloud && room}<button disabled={!!cloud.busy} onclick={() => act(e.address, () => upload([e.address]))}>back up</button>{/if}
+              {#if on && onPc && !inCloud && room}<button disabled={keyBusy} onclick={() => act(e.address, () => upload([e.address]))}>back up</button>{/if}
               {#if inCloud}
-                <button disabled={!!cloud.busy} onclick={() => (close(), (open = { address: e.address, kind: 'drop', text: '' }))}
-                  >remove from VanityCloud</button
-                >
+                <button disabled={keyBusy} onclick={() => confirmRemoval(e.address, 'drop')}>remove from VanityCloud</button>
               {/if}
-              {#if onPc}<button onclick={() => (close(), (open = { address: e.address, kind: 'delete', text: '' }))}>delete</button>{/if}
+              {#if onPc}<button disabled={keyBusy} onclick={() => confirmRemoval(e.address, 'delete')}>delete</button>{/if}
             </span>
           </div>
 
@@ -378,9 +410,9 @@
                 <b>Delete this key for good?</b> Anything held by this address is lost unless you have the key somewhere else. This can't be undone.
               {/if}
               <div class="row">
-                <input class="in pw" type="password" bind:value={pw} placeholder="Vault password" use:focus />
-                <button class="btn sm danger" disabled={!pw} onclick={() => remove(e.address)}>{inCloud ? 'Delete from this PC' : 'Delete forever'}</button>
-                <button class="btn sm" onclick={close}>Keep it</button>
+                <input class="in pw" type="password" bind:value={pw} disabled={deleting} placeholder="Vault password" use:focus />
+                <button class="btn sm danger" disabled={!pw || keyBusy} onclick={() => remove(e.address)}>{deleting ? 'Deleting…' : inCloud ? 'Delete from this PC' : 'Delete forever'}</button>
+                <button class="btn sm" disabled={deleting} onclick={close}>Keep it</button>
               </div>
             </div>
           {:else if mine?.kind === 'drop'}
@@ -392,7 +424,7 @@
               {/if}
               <div class="row">
                 <input class="in pw" type="password" bind:value={pw} placeholder="Vault password" use:focus />
-                <button class="btn sm danger" disabled={!pw || !!cloud.busy} onclick={() => { const p = pw; close(); act(e.address, () => drop([e.address], p)); }}>{onPc ? 'Remove from VanityCloud' : 'Remove forever'}</button>
+                <button class="btn sm danger" disabled={!pw || keyBusy} onclick={() => { const p = pw; close(); act(e.address, () => drop([e.address], p)); }}>{onPc ? 'Remove from VanityCloud' : 'Remove forever'}</button>
                 <button class="btn sm" onclick={close}>Keep it</button>
               </div>
             </div>
@@ -417,7 +449,7 @@
             {#if pUpload.length}
               <button
                 class="btn sm pri"
-                disabled={!!cloud.busy || pUpload.length > room}
+                disabled={keyBusy || pUpload.length > room}
                 title={pUpload.length > room ? `Only ${keys(room)} more fit in VanityCloud` : ''}
                 onclick={() => bulk(pUpload, upload)}
               >
@@ -425,17 +457,17 @@
               </button>
             {/if}
             {#if pRestore.length}
-              <button class="btn sm" disabled={!!cloud.busy} onclick={() => bulk(pRestore, (a) => restore(a, onChanged))}>
+              <button class="btn sm" disabled={keyBusy} onclick={() => bulk(pRestore, (a) => restore(a, onChanged))}>
                 Restore {pRestore.length.toLocaleString('en-US')} to this PC
               </button>
             {/if}
             {#if pCloud.length}
-              <button class="btn sm" disabled={!!cloud.busy} onclick={() => (bulkAsk = 'drop')}>Remove {pCloud.length.toLocaleString('en-US')} from VanityCloud</button>
+              <button class="btn sm" disabled={keyBusy} onclick={() => askBulk('drop')}>Remove {pCloud.length.toLocaleString('en-US')} from VanityCloud</button>
             {/if}
             {#if pLocal.length}
-              <button class="btn sm danger" onclick={() => (bulkAsk = 'delete')}>Delete {pLocal.length.toLocaleString('en-US')} from this PC</button>
+              <button class="btn sm danger" disabled={keyBusy} onclick={() => askBulk('delete')}>Delete {pLocal.length.toLocaleString('en-US')} from this PC</button>
             {/if}
-            <button class="btn sm" onclick={pickNone}>Cancel</button>
+            <button class="btn sm" disabled={deleting} onclick={pickNone}>Cancel</button>
           </span>
         </div>
         {#if pUpload.length > room}
@@ -454,9 +486,9 @@
               <b>Delete {keys(pLocal.length)} from this PC?</b> Each has a copy in VanityCloud, so you can restore them later.
             {/if}
             <div class="row">
-              <input class="in pw" type="password" bind:value={bulkPw} placeholder="Vault password" use:focus />
-              <button class="btn sm danger" disabled={!bulkPw} onclick={() => deleteLocal(pLocal)}>{lostLocal ? 'Delete forever' : 'Delete from this PC'}</button>
-              <button class="btn sm" onclick={() => ((bulkAsk = ''), (bulkPw = ''))}>Keep them</button>
+              <input class="in pw" type="password" bind:value={bulkPw} disabled={deleting} placeholder="Vault password" use:focus />
+              <button class="btn sm danger" disabled={!bulkPw || keyBusy || !pLocal.length} onclick={() => deleteLocal(pLocal)}>{deleting ? 'Deleting…' : lostLocal ? 'Delete forever' : 'Delete from this PC'}</button>
+              <button class="btn sm" disabled={deleting} onclick={() => askBulk('')}>Keep them</button>
             </div>
           </div>
         {:else if bulkAsk === 'drop'}
@@ -471,10 +503,10 @@
             {/if}
             <div class="row">
               <input class="in pw" type="password" bind:value={bulkPw} placeholder="Vault password" use:focus />
-              <button class="btn sm danger" disabled={!bulkPw || !!cloud.busy} onclick={() => bulk(pCloud, (a) => drop(a, bulkPw))}
+              <button class="btn sm danger" disabled={!bulkPw || keyBusy || !pCloud.length} onclick={() => bulk(pCloud, (a) => drop(a, bulkPw))}
                 >{lostCloud ? 'Remove forever' : 'Remove from VanityCloud'}</button
               >
-              <button class="btn sm" onclick={() => ((bulkAsk = ''), (bulkPw = ''))}>Keep them</button>
+              <button class="btn sm" onclick={() => askBulk('')}>Keep them</button>
             </div>
           </div>
         {/if}
@@ -492,7 +524,7 @@
   <div class="over">
     <div class="label">Start over</div>
     <p>Delete the vault on this PC, your VanityCloud account and everything the app remembers here.</p>
-    <button class="btn sm danger" onclick={() => (wiping = true)}>Delete everything</button>
+    <button class="btn sm danger" disabled={keyBusy} onclick={() => (close(), askBulk(''), (wiping = true))}>Delete everything</button>
   </div>
 </div>
 

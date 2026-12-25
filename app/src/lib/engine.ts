@@ -166,6 +166,7 @@ const real = {
   backupDeleteAccount: (password: string) => invoke<void>('backup_delete_account', { password }),
   // Nothing goes online until the user answers. `trust`: don't ask again until the vault locks.
   onNetAsk: (cb: (a: NetAsk) => void) => sub('net-ask', cb),
+  onNetDismiss: (cb: (id: number) => void) => sub<number>('net-dismiss', cb),
   netAnswer: (id: number, ok: boolean, trust: boolean) => invoke<void>('net_answer', { id, ok, trust }),
   // A secret to the clipboard, kept out of Windows clipboard history and cleared after 30 seconds.
   copyPrivate: (text: string) => invoke<void>('copy_private', { text }),
@@ -185,15 +186,24 @@ function mock(): typeof real {
   let status: Status = 'none';
   // The stand-in for the core's asking wire: the same questions, with made-up values.
   const askCbs = new Set<(a: NetAsk) => void>();
+  const dismissCbs = new Set<(id: number) => void>();
   const answers = new Map<number, (ok: boolean) => void>();
   let asked = 0;
   let trusted = false;
   const fake = (n: number) => btoa(String.fromCharCode(...Array.from({ length: n }, () => Math.floor(Math.random() * 256))));
   const ask = async (path: string, body: Record<string, unknown>, signedIn = false, part = 0, parts = 0) => {
-    if (trusted) return;
+    if (trusted && path !== 'speed') return;
     const id = ++asked;
     const ok = await new Promise<boolean>((r) => {
-      answers.set(id, r);
+      const timer = window.setTimeout(() => {
+        answers.delete(id);
+        dismissCbs.forEach((cb) => cb(id));
+        r(false);
+      }, 600_000);
+      answers.set(id, (ok) => {
+        clearTimeout(timer);
+        r(ok);
+      });
       askCbs.forEach((cb) =>
         cb({ id, path, url: `https://api.vanityvault.no/v1/${path}`, userAgent: 'VanityVault/preview', signedIn, raw: JSON.stringify(body), part, parts }),
       );
@@ -320,6 +330,12 @@ function mock(): typeof real {
     lock: async () => {
       status = 'locked';
       user = '';
+      trusted = false;
+      for (const [id, answer] of answers) {
+        dismissCbs.forEach((cb) => cb(id));
+        answer(false);
+      }
+      answers.clear();
     },
     list: async () => entries,
     secret: async (_a, p) => {
@@ -426,8 +442,9 @@ function mock(): typeof real {
       status = 'none';
     },
     onNetAsk: (cb) => (askCbs.add(cb), () => askCbs.delete(cb)),
+    onNetDismiss: (cb) => (dismissCbs.add(cb), () => dismissCbs.delete(cb)),
     netAnswer: async (id, ok, trust) => {
-      if (ok && trust) trusted = true;
+      if (ok && trust && answers.has(id)) trusted = true;
       answers.get(id)?.(ok);
       answers.delete(id);
     },

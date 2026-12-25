@@ -21,7 +21,6 @@
 //! request is shown in full in the app first (`Asking`), and nothing is sent until it is approved.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -59,7 +58,12 @@ pub struct WireError {
 
 /// How a request reaches the server, so the transport can be swapped out.
 pub trait Wire: Send {
-    fn call(&self, path: &str, token: Option<&str>, body: Value) -> Result<Value, WireError>;
+    fn call(&self, path: &str, token: Option<&str>, body: Value) -> Result<Value, WireError> {
+        self.call_after(path, token, body, &|| Ok(()))
+    }
+    /// Run the local step after consent and before sending this specific batch.
+    /// A refused request never touches the vault. A failed local step sends nothing.
+    fn call_after(&self, path: &str, token: Option<&str>, body: Value, before: &dyn Fn() -> Result<(), String>) -> Result<Value, WireError>;
     /// The calls that follow are batch `part` of `parts` of one big job (0 of 0: not a batch).
     fn batch(&self, _part: usize, _parts: usize) {}
 }
@@ -119,44 +123,100 @@ impl Http {
 }
 
 impl Wire for Http {
-    fn call(&self, path: &str, token: Option<&str>, body: Value) -> Result<Value, WireError> {
+    fn call_after(&self, path: &str, token: Option<&str>, body: Value, before: &dyn Fn() -> Result<(), String>) -> Result<Value, WireError> {
+        before().map_err(|message| WireError { status: 0, message })?;
         self.send(path, token, &body.to_string())
     }
 }
 
 const CANCELLED: &str = "Cancelled. Nothing was sent.";
 
-/// The answers to pending `net-ask` questions, and the "don't ask again until the vault locks" tick.
+/// The request and its approval belong to one unlock. Closing the vault retires
+/// the request even when its answer is already on the way to the waiting thread.
 #[derive(Default)]
 pub struct Ask {
-    pending: Mutex<HashMap<u64, mpsc::Sender<bool>>>,
-    next: AtomicU64,
-    trusted: AtomicBool,
-    /// True while the vault is open. While it is not (from the start of the app, and from every
-    /// lock), no question is asked and nothing is sent, ticked "stop showing these" or not.
-    open: AtomicBool,
+    prompts: Mutex<Prompts>,
 }
 pub type SharedAsk = Arc<Ask>;
 
+#[derive(Default)]
+struct Prompts {
+    next: u64,
+    open: bool,
+    closing: usize,
+    trusted: bool,
+    // The sender is taken by the first answer. The slot stays until the receiver
+    // consumes it, or a lock cancels it.
+    pending: HashMap<u64, Option<mpsc::Sender<(bool, bool)>>>,
+}
+
+/// An unlock can finish before the previous backup operation returns from HTTP.
+/// Keep requests paused until that operation has yielded and its session is forgotten.
+#[must_use = "keep the guard until the backup session has been forgotten"]
+pub(crate) struct Closing<'a>(&'a Ask);
+
+impl Drop for Closing<'_> {
+    fn drop(&mut self) {
+        self.0.prompts.held().closing -= 1;
+    }
+}
+
 impl Ask {
-    /// The vault is locking: every waiting question is answered "don't send", and until
-    /// `reopen` no new one is asked. Nothing may keep waiting on a Send window, least of all the
-    /// lock itself, and a big upload must not carry on asking from under the lock screen.
-    pub fn close(&self) {
-        let mut pending = self.pending.held();
-        self.open.store(false, Ordering::SeqCst);
-        // "Stop showing these" was said for one open vault, not for whoever opens the next.
-        self.trusted.store(false, Ordering::SeqCst);
-        for (_, answer) in pending.drain() {
-            let _ = answer.send(false);
+    pub(crate) fn close(&self) -> Closing<'_> {
+        let mut state = self.prompts.held();
+        state.open = false;
+        state.trusted = false;
+        state.pending.clear(); // dropping the senders wakes any waiting calls
+        state.closing += 1;
+        Closing(self)
+    }
+
+    pub fn reopen(&self) {
+        self.prompts.held().open = true;
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        let state = self.prompts.held();
+        state.open && state.closing == 0
+    }
+
+    fn answer(&self, id: u64, ok: bool, trust: bool) {
+        if let Some(tx) = self.prompts.held().pending.get_mut(&id).and_then(Option::take) {
+            let _ = tx.send((ok, trust));
         }
     }
 
-    /// The vault is open again.
-    pub fn reopen(&self) {
-        // Under the same lock as `close`, so the two can't cross.
-        let _pending = self.pending.held();
-        self.open.store(true, Ordering::SeqCst);
+    fn approve(&self, path: &str, timeout: Duration, show: impl FnOnce(u64) -> bool, dismiss: impl FnOnce(u64)) -> bool {
+        let (id, rx) = {
+            let mut state = self.prompts.held();
+            if !state.open || state.closing != 0 {
+                return false;
+            }
+            if path == "entries/list" || path == "logout" || (path != "speed" && state.trusted) {
+                return true;
+            }
+            let id = state.next;
+            state.next += 1;
+            let (tx, rx) = mpsc::channel();
+            state.pending.insert(id, Some(tx));
+            (id, rx)
+        };
+        // Never hold the prompt lock while emitting an event or waiting for the user.
+        let answer = if show(id) { rx.recv_timeout(timeout).ok() } else { None };
+        let accepted = {
+            let mut state = self.prompts.held();
+            let live = state.pending.remove(&id).is_some() && state.open;
+            if let (true, Some((true, trust))) = (live, answer) {
+                state.trusted |= trust && path != "speed";
+                true
+            } else {
+                false
+            }
+        };
+        if answer.is_none() {
+            dismiss(id);
+        }
+        accepted
     }
 }
 
@@ -177,48 +237,36 @@ impl Asking {
     }
 
     fn approved(&self, path: &str, token: Option<&str>, raw: &str) -> bool {
-        // Fetching the locked boxes (`{"after":""}`) and signing out (`{}`) carry no data, only the
-        // session pass, so they don't ask. The app's texts say so.
-        // A shared card speed ("speed") always asks, whatever was ticked for the backup.
-        // First of all: nothing goes out while the vault is locked, whatever was ticked.
-        if !self.ask.open.load(Ordering::SeqCst) {
-            return false;
-        }
-        if path == "entries/list" || path == "logout" || (path != "speed" && self.ask.trusted.load(Ordering::SeqCst)) {
-            return true;
-        }
-        let id = self.ask.next.fetch_add(1, Ordering::SeqCst);
-        let (tx, rx) = mpsc::channel();
-        {
-            // Checked under the same lock `close` takes, so a question can't slip in behind it.
-            let mut pending = self.ask.pending.held();
-            if !self.ask.open.load(Ordering::SeqCst) {
-                return false;
-            }
-            pending.insert(id, tx);
-        }
         let (part, parts) = *self.batch.held();
-        let shown = json!({
-            "part": part,
-            "parts": parts,
-            "id": id,
-            "path": path,
-            "url": format!("{}/v1/{path}", self.inner.base),
-            "userAgent": USER_AGENT,
-            // The session pass itself is not shown: it is a random number the server gave out at sign-in.
-            "signedIn": token.is_some(),
-            "raw": raw,
-        });
-        let ok = self.app.emit("net-ask", shown).is_ok() && rx.recv_timeout(Duration::from_secs(600)).unwrap_or(false);
-        self.ask.pending.held().remove(&id);
-        ok
+        self.ask.approve(
+            path,
+            Duration::from_secs(600),
+            |id| {
+                let shown = json!({
+                    "part": part,
+                    "parts": parts,
+                    "id": id,
+                    "path": path,
+                    "url": format!("{}/v1/{path}", self.inner.base),
+                    "userAgent": USER_AGENT,
+                    "signedIn": token.is_some(),
+                    "raw": raw,
+                });
+                self.app.emit("net-ask", shown).is_ok()
+            },
+            |id| { let _ = self.app.emit("net-dismiss", id); },
+        )
     }
 }
 
 impl Wire for Asking {
-    fn call(&self, path: &str, token: Option<&str>, body: Value) -> Result<Value, WireError> {
+    fn call_after(&self, path: &str, token: Option<&str>, body: Value, before: &dyn Fn() -> Result<(), String>) -> Result<Value, WireError> {
         let raw = body.to_string();
         if !self.approved(path, token, &raw) {
+            return Err(WireError { status: 0, message: CANCELLED.into() });
+        }
+        before().map_err(|message| WireError { status: 0, message })?;
+        if !self.ask.is_open() {
             return Err(WireError { status: 0, message: CANCELLED.into() });
         }
         self.inner.send(path, token, &raw)
@@ -232,14 +280,7 @@ impl Wire for Asking {
 /// The answer to a `net-ask`. `trust`: don't ask again until the vault locks.
 #[tauri::command]
 pub fn net_answer(ask: State<SharedAsk>, id: u64, ok: bool, trust: bool) {
-    // Only an answer to a request that is still waiting counts: a late or repeated answer
-    // changes nothing, "stop showing these" included.
-    if let Some(tx) = ask.pending.held().remove(&id) {
-        if ok && trust {
-            ask.trusted.store(true, Ordering::SeqCst);
-        }
-        let _ = tx.send(ok);
-    }
+    ask.answer(id, ok, trust);
 }
 
 struct Session {
@@ -363,8 +404,12 @@ impl Backup {
 
     /// A call as the signed-in user. If the server no longer knows the session, the app signs out.
     fn call(&mut self, path: &str, body: Value) -> Result<Value, String> {
+        self.call_after(path, body, &|| Ok(()))
+    }
+
+    fn call_after(&mut self, path: &str, body: Value, before: &dyn Fn() -> Result<(), String>) -> Result<Value, String> {
         let s = self.session.as_ref().ok_or("Sign in to your backup first.")?;
-        self.wire.call(path, Some(&s.token), body).map_err(|e| {
+        self.wire.call_after(path, Some(&s.token), body, before).map_err(|e| {
             if e.status == 401 {
                 self.session = None;
             }
@@ -374,18 +419,22 @@ impl Backup {
 
     /// Sends one call per batch, telling the wire which batch each is, so the Send window can say
     /// "batch 3 of 7". Stops at the first that fails; the batches before it are stored.
-    fn batched(&mut self, path: &str, calls: Vec<Value>) -> Result<(), String> {
-        let parts = calls.len();
-        let mut done = Ok(());
-        for (i, body) in calls.into_iter().enumerate() {
-            self.wire.batch(if parts > 1 { i + 1 } else { 0 }, if parts > 1 { parts } else { 0 });
-            done = self.call(path, body).map(|_| ());
-            if done.is_err() {
-                break;
+    fn batched(&mut self, count: usize, mut send: impl FnMut(&mut Self, std::ops::Range<usize>) -> Result<(), String>) -> Result<usize, String> {
+        let parts = count.div_ceil(PER_CALL);
+        let result = (0..count).step_by(PER_CALL).enumerate().try_for_each(|(i, start)| {
+            if parts > 1 {
+                self.wire.batch(i + 1, parts);
             }
-        }
+            send(self, start..(start + PER_CALL).min(count)).map_err(|e| {
+                if start > 0 && e == CANCELLED {
+                    format!("Cancelled. The first {start} keys were processed. This batch was not sent.")
+                } else {
+                    e
+                }
+            })
+        });
         self.wire.batch(0, 0);
-        done
+        result.map(|()| count)
     }
 
     fn start(&mut self, username: String, account_id: String, key: Secret, answer: &Value) -> Result<(), String> {
@@ -402,7 +451,7 @@ impl Backup {
         let salt = r["salt"].as_str().and_then(|s| B64.decode(s).ok()).filter(|s| s.len() == 16).ok_or(BAD_ANSWER)?;
         let num = |name: &str| r["kdf"][name].as_u64().and_then(|n| u32::try_from(n).ok());
         let kdf = Kdf { m_kib: num("m_kib").ok_or(BAD_ANSWER)?, t: num("t").ok_or(BAD_ANSWER)?, p: num("p").ok_or(BAD_ANSWER)? };
-        let fine = (MIN_KDF.m_kib..=1_048_576).contains(&kdf.m_kib) && (MIN_KDF.t..=10).contains(&kdf.t) && (MIN_KDF.p..=4).contains(&kdf.p);
+        let fine = (MIN_KDF.m_kib..=vault::MAX_KDF_MEMORY_KIB).contains(&kdf.m_kib) && (MIN_KDF.t..=10).contains(&kdf.t) && (MIN_KDF.p..=4).contains(&kdf.p);
         fine.then_some((salt, kdf)).ok_or_else(|| "The VanityCloud server asked for password settings this app does not accept.".into())
     }
 
@@ -619,7 +668,7 @@ impl Backup {
         let (account_id, key) = self.session.as_ref().map(|s| (s.account_id.clone(), s.key.clone())).ok_or("Sign in to your backup first.")?;
         let (mut found, mut seen, mut unreadable) = (Vec::new(), HashSet::new(), 0);
         let mut after = String::new();
-        for _ in 0..MAX_PAGES {
+        for page_number in 1..=MAX_PAGES {
             let r = self.call("entries/list", json!({ "after": after }))?;
             let page = r["entries"].as_array().ok_or(BAD_ANSWER)?;
             for e in page {
@@ -638,11 +687,14 @@ impl Backup {
                     _ => unreadable += 1,
                 }
             }
-            if page.is_empty() || r["more"].as_bool() != Some(true) {
+            if r["more"].as_bool() != Some(true) {
                 break;
             }
+            if page.is_empty() || page_number == MAX_PAGES {
+                return Err(BAD_ANSWER.into());
+            }
         }
-        found.sort_by(|a, b| b.view.at.cmp(&a.view.at));
+        found.sort_by_key(|e| std::cmp::Reverse(e.view.at));
         let entries = found.iter().map(|e| e.view.clone()).collect();
         if let Some(s) = self.session.as_mut() {
             s.remote = found;
@@ -652,31 +704,37 @@ impl Backup {
 
     /// Locks these keys and stores them. A key that is already there is overwritten in place.
     pub fn upload(&mut self, entries: Vec<Entry>) -> Result<usize, String> {
-        let (account_id, key) = self.session.as_ref().map(|s| (s.account_id.clone(), s.key.clone())).ok_or("Sign in to your backup first.")?;
-        let calls: Vec<Value> = entries
-            .chunks(PER_CALL)
-            .map(|chunk| {
-                let boxes: Vec<Value> = chunk
-                    .iter()
-                    .map(|e| {
-                        let id = entry_id(&key, &e.view.address);
-                        let s = seal(&key, &aad(&account_id, &format!("entry/{id}")), &e.plain());
-                        json!({ "id": id, "nonce": s.nonce, "ct": s.ct })
-                    })
-                    .collect();
-                json!({ "entries": boxes })
-            })
-            .collect();
-        self.batched("entries/put", calls)?;
-        let n = entries.len();
-        if let Some(s) = self.session.as_mut() {
-            for e in entries {
-                if !s.remote.iter().any(|r| r.view.address == e.view.address) {
-                    s.remote.push(e);
-                }
+        self.upload_batches(entries, None)
+    }
+
+    /// Keep confirmed batches in the cache even if a later batch is cancelled.
+    /// A manual upload also clears the local exclusion for each confirmed batch.
+    fn upload_batches(&mut self, entries: Vec<Entry>, manual: Option<&SharedVault>) -> Result<usize, String> {
+        let s = self.session.as_ref().ok_or("Sign in to your backup first.")?;
+        let (account_id, key) = (s.account_id.clone(), s.key.clone());
+        let mut known = self.backed_up()?;
+        let count = entries.len();
+        let mut remaining = entries.into_iter();
+        self.batched(count, |this, range| {
+            let chunk: Vec<_> = remaining.by_ref().take(range.len()).collect();
+            let boxes: Vec<_> = chunk.iter().map(|e| {
+                let id = entry_id(&key, &e.view.address);
+                let s = seal(&key, &aad(&account_id, &format!("entry/{id}")), &e.plain());
+                json!({ "id": id, "nonce": s.nonce, "ct": s.ct })
+            }).collect();
+            this.call("entries/put", json!({ "entries": boxes }))?;
+            let local = manual.map(|vault| {
+                let addresses: Vec<_> = chunk.iter().map(|e| e.view.address.clone()).collect();
+                vault.held().set_local_only(&addresses, false)
+            });
+            if let Some(s) = &mut this.session {
+                s.remote.extend(chunk.into_iter().filter(|e| known.insert(e.view.address.clone())));
             }
-        }
-        Ok(n)
+            if let Some(Err(e)) = local {
+                return Err(format!("This batch was backed up, but its automatic backup settings could not be saved. {e}"));
+            }
+            Ok(())
+        })
     }
 
     /// The addresses in the backup as last listed or uploaded.
@@ -701,15 +759,19 @@ impl Backup {
             .collect()
     }
 
-    /// Removes keys from the backup. The local vault is not touched.
-    pub fn remove(&mut self, addresses: &[String]) -> Result<usize, String> {
+    /// Persist exclusions only for a batch the user approved. If the server's reply
+    /// gets lost, keep these marks: it may already have removed the keys.
+    fn remove(&mut self, addresses: &[String], mark: impl Fn(&[String]) -> Result<(), String>) -> Result<usize, String> {
         let key = self.session.as_ref().map(|s| s.key.clone()).ok_or("Sign in to your backup first.")?;
-        let calls = addresses.chunks(PER_CALL).map(|chunk| json!({ "ids": chunk.iter().map(|a| entry_id(&key, a)).collect::<Vec<_>>() })).collect();
-        self.batched("entries/delete", calls)?;
-        if let Some(s) = self.session.as_mut() {
-            s.remote.retain(|e| !addresses.contains(&e.view.address));
-        }
-        Ok(addresses.len())
+        self.batched(addresses.len(), |this, range| {
+            let chunk = &addresses[range];
+            let ids: Vec<_> = chunk.iter().map(|a| entry_id(&key, a)).collect();
+            this.call_after("entries/delete", json!({ "ids": ids }), &|| mark(chunk))?;
+            if let Some(s) = &mut this.session {
+                s.remote.retain(|e| !chunk.contains(&e.view.address));
+            }
+            Ok(())
+        })
     }
 }
 
@@ -869,7 +931,7 @@ pub fn backup_recover(
 pub fn backup_forget(vault: State<SharedVault>, vault_password: String) -> Result<(), String> {
     let vault_password = Zeroizing::new(vault_password);
     owner(&vault, None, &vault_password)?;
-    vault.held().set_cloud_account(None)
+    vault.held().forget_cloud_account()
 }
 
 #[tauri::command(async)]
@@ -886,10 +948,7 @@ pub fn backup_list(backup: State<SharedBackup>) -> Result<Listing, String> {
 #[tauri::command(async)]
 pub fn backup_upload(backup: State<SharedBackup>, vault: State<SharedVault>, addresses: Vec<String>) -> Result<usize, String> {
     let entries = vault.held().copies(&addresses)?;
-    let sent = backup.held().upload(entries)?;
-    // Backed up by hand: no longer "this PC only".
-    let _ = vault.held().set_local_only(&addresses, false);
-    Ok(sent)
+    backup.held().upload_batches(entries, Some(&vault))
 }
 
 /// Backs up the vault's keys that the backup doesn't have yet, for "back up new finds
@@ -899,16 +958,19 @@ pub fn backup_upload(backup: State<SharedBackup>, vault: State<SharedVault>, add
 /// backing one up by hand sends it again.
 #[tauri::command(async)]
 pub fn backup_upload_new(backup: State<SharedBackup>, vault: State<SharedVault>) -> Result<usize, String> {
-    let have = backup.held().backed_up()?;
-    let missing = {
+    // Serialize the decision with manual backup operations. Hold the vault only
+    // while building the snapshot, never over a prompt or a network call.
+    let mut backup = backup.held();
+    let have = backup.backed_up()?;
+    let entries = {
         let vault = vault.held();
-        to_send(vault.list().into_iter().map(|e| e.address).collect(), &have, &vault.local_only())
+        let missing = to_send(vault.list().into_iter().map(|e| e.address).collect(), &have, &vault.local_only());
+        if missing.is_empty() {
+            return Ok(0);
+        }
+        vault.copies(&missing)?
     };
-    if missing.is_empty() {
-        return Ok(0);
-    }
-    let entries = vault.held().copies(&missing)?;
-    backup.held().upload(entries)
+    backup.upload(entries)
 }
 
 /// Puts keys from the backup into the local vault. Returns how many were new to it.
@@ -924,12 +986,7 @@ pub fn backup_restore(backup: State<SharedBackup>, vault: State<SharedVault>, ad
 pub fn backup_remove(backup: State<SharedBackup>, vault: State<SharedVault>, addresses: Vec<String>, password: String) -> Result<usize, String> {
     let password = Zeroizing::new(password);
     vault.held().check(&password)?;
-    // Those still in the vault are "this PC only" from here on, so automatic backup does not
-    // send them straight back. Marked first: a big removal goes in batches and can stop halfway
-    // ("Don't send", the network), and the batches that went must stay away too. A mark on a key
-    // that is still in the backup changes nothing.
-    vault.held().set_local_only(&addresses, true)?;
-    backup.held().remove(&addresses)
+    backup.held().remove(&addresses, |chunk| vault.held().set_local_only(chunk, true))
 }
 
 /// What automatic backup sends: the vault's keys that the backup lacks, minus the ones the user
@@ -992,6 +1049,7 @@ mod tests {
         lose: u32,
         /// While set, every call fails with this.
         fail: Option<(u16, &'static str)>,
+        cancel_after: Option<usize>,
     }
     #[derive(Clone, Default)]
     struct Server(Arc<Mutex<Fake>>);
@@ -1009,7 +1067,14 @@ mod tests {
     }
 
     impl Wire for Server {
-        fn call(&self, path: &str, token: Option<&str>, b: Value) -> Result<Value, WireError> {
+        fn call_after(&self, path: &str, token: Option<&str>, b: Value, before: &dyn Fn() -> Result<(), String>) -> Result<Value, WireError> {
+            if let Some(ref mut n) = self.0.held().cancel_after {
+                if *n == 0 {
+                    return Err(WireError { status: 0, message: CANCELLED.into() });
+                }
+                *n -= 1;
+            }
+            before().map_err(|message| WireError { status: 0, message })?;
             let mut guard = self.0.lock().unwrap();
             let f = &mut *guard;
             let fail = |status, message: &str| Err(WireError { status, message: message.into() });
@@ -1107,7 +1172,9 @@ mod tests {
                     // Small pages, so the paging is exercised.
                     let after = b["after"].as_str().unwrap_or("").to_string();
                     let all: Vec<Value> = f.entries.entry(id).or_default().iter().filter(|(k, _)| **k > after).map(|(_, v)| v.clone()).collect();
-                    Ok(json!({ "entries": all[..all.len().min(20)], "more": all.len() > 20 }))
+                    // Exercise pagination, but still fit a full account within MAX_PAGES.
+                    const PAGE: usize = 25;
+                    Ok(json!({ "entries": all[..all.len().min(PAGE)], "more": all.len() > PAGE }))
                 }
                 "entries/put" => {
                     let list = b["entries"].as_array().unwrap();
@@ -1174,7 +1241,7 @@ mod tests {
         assert_eq!(back.iter().find(|e| e.view == entry(4).view).unwrap().seed[..], [4u8; 32]);
 
         // Remove one, then change the password.
-        b.remove(&[entry(2).view.address]).unwrap();
+        b.remove(&[entry(2).view.address], |_| Ok(())).unwrap();
         assert_eq!(b.list().unwrap().entries.len(), 6);
         assert!(b.change_password(PW2, PW2, kdf).unwrap_err().contains("Wrong password"));
         assert!(b.change_password(PW, "abc", kdf).is_err());
@@ -1351,12 +1418,78 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_batches_change_only_the_confirmed_exclusions() {
+        let server = Server::default();
+        let mut b = client(&server);
+        b.register("tester", PW, FAST).unwrap();
+        let many = entries(201);
+        let all: Vec<_> = many.iter().map(|e| e.view.address.clone()).collect();
+        b.upload(many).unwrap();
+        let marks = Mutex::new(HashSet::<String>::new());
+        let mark = |chunk: &[String]| {
+            marks.held().extend(chunk.iter().cloned());
+            Ok(())
+        };
+
+        server.0.held().cancel_after = Some(0);
+        assert_eq!(b.remove(&all, mark).unwrap_err(), CANCELLED);
+        assert!(marks.held().is_empty());
+        assert_eq!(b.backed_up().unwrap().len(), 201);
+
+        server.0.held().cancel_after = Some(1);
+        assert!(b.remove(&all, mark).unwrap_err().contains("first 200"));
+        assert_eq!(*marks.held(), all[..PER_CALL].iter().cloned().collect::<HashSet<_>>());
+        assert_eq!(b.backed_up().unwrap(), HashSet::from([all[200].clone()]));
+        server.0.held().cancel_after = None;
+        assert_eq!(addresses(&b.list().unwrap()), all[200..]);
+        assert_eq!(b.remove(&all[200..], |_| Err("write failed".into())).unwrap_err(), "write failed");
+        assert_eq!(addresses(&b.list().unwrap()), all[200..], "failed local save must not send");
+    }
+
+    #[test]
+    fn a_partial_manual_upload_clears_only_confirmed_marks() {
+        let server = Server::default();
+        let mut b = client(&server);
+        b.register("tester", PW, FAST).unwrap();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("manual-batch-{}.json", std::process::id()));
+        let mut v = vault::Vault::new(path.clone());
+        v.create(PW, FAST).unwrap();
+        v.add_many(entries(201)).unwrap();
+        let all: Vec<_> = entries(201).into_iter().map(|e| e.view.address).collect();
+        v.set_local_only(&all, true).unwrap();
+        let vault = Arc::new(Mutex::new(v));
+        server.0.held().cancel_after = Some(1);
+        assert!(b.upload_batches(entries(201), Some(&vault)).unwrap_err().contains("first 200"));
+        assert_eq!(b.backed_up().unwrap().len(), PER_CALL);
+        vault.held().lock().unwrap();
+        vault.held().unlock(PW).unwrap();
+        assert_eq!(vault.held().local_only(), HashSet::from([all[200].clone()]));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_fresh_listing_checks_every_promised_copy() {
+        let server = Server::default();
+        let mut a = client(&server);
+        a.register("tester", PW, FAST).unwrap();
+        a.upload(entries(3)).unwrap();
+        let all = addresses(&a.list().unwrap());
+        let mut b = client(&server);
+        b.login("tester", PW).unwrap();
+        b.remove(&all[..1], |_| Ok(())).unwrap();
+        assert_eq!(a.backed_up().unwrap().len(), 3);
+        assert_eq!(a.missing(&all).unwrap(), 1);
+        server.0.held().fail = Some((0, "offline"));
+        assert_eq!(a.missing(&all).unwrap_err(), "offline");
+    }
+
+    #[test]
     fn large_batches_are_split() {
         let server = Server::default();
         let mut b = client(&server);
         b.register("tester", PW, FAST).unwrap();
-        // 450 distinct keys: the stand-in server refuses more than 200 per call.
-        let many: Vec<Entry> = (0..450u32)
+        // A full account fills all 40 test pages. Each upload is at most 200 entries.
+        let many: Vec<Entry> = (0..1000u32)
             .map(|i| {
                 let mut seed = Secret::of(&[0u8; 32]);
                 seed[..4].copy_from_slice(&i.to_le_bytes());
@@ -1365,10 +1498,10 @@ mod tests {
             })
             .collect();
         let all: Vec<String> = many.iter().map(|e| e.view.address.clone()).collect();
-        assert_eq!(b.upload(many).unwrap(), 450);
-        assert_eq!(b.list().unwrap().entries.len(), 450);
-        b.remove(&all[..300]).unwrap();
-        assert_eq!(b.list().unwrap().entries.len(), 150);
+        assert_eq!(b.upload(many).unwrap(), 1000);
+        assert_eq!(b.list().unwrap().entries.len(), 1000);
+        b.remove(&all[..300], |_| Ok(())).unwrap();
+        assert_eq!(b.list().unwrap().entries.len(), 700);
     }
 
     /// The same journey over real HTTP. VV_TEST_API says where: a server on this PC
@@ -1441,14 +1574,47 @@ mod tests {
     #[test]
     fn nothing_is_asked_before_the_vault_opens_or_after_it_locks() {
         let ask = Ask::default();
-        assert!(!ask.open.load(Ordering::SeqCst), "closed from the start");
+        let no_prompt = |_| panic!("unexpected prompt");
+        assert!(!ask.approve("entries/list", Duration::ZERO, no_prompt, |_| {}));
         ask.reopen();
-        ask.trusted.store(true, Ordering::SeqCst);
-        let (tx, rx) = mpsc::channel();
-        ask.pending.lock().unwrap().insert(1, tx);
-        ask.close();
-        assert_eq!(rx.recv().unwrap(), false, "a waiting question is answered with don't send");
-        assert!(!ask.open.load(Ordering::SeqCst));
-        assert!(!ask.trusted.load(Ordering::SeqCst), "stop showing these ends with the lock");
+        assert!(ask.approve("login", Duration::ZERO, |id| { ask.answer(id, true, true); true }, |_| {}));
+        assert!(ask.approve("entries/put", Duration::ZERO, no_prompt, |_| {}));
+        assert!(!ask.approve("speed", Duration::ZERO, |id| { ask.answer(id, false, true); true }, |_| {}));
+        drop(ask.close());
+        assert!(!ask.is_open());
+        assert!(!ask.prompts.held().trusted);
+    }
+
+    #[test]
+    fn a_quick_unlock_waits_for_the_previous_job_to_finish() {
+        let ask = Ask::default();
+        ask.reopen();
+        let closing = ask.close();
+        ask.reopen();
+        assert!(!ask.approve("entries/list", Duration::ZERO, |_| panic!(), |_| {}));
+        assert!(!ask.approve("entries/delete", Duration::ZERO, |_| panic!(), |_| {}));
+        drop(closing);
+        assert!(ask.is_open());
+        assert!(ask.approve("entries/list", Duration::ZERO, |_| panic!(), |_| {}));
+    }
+
+    #[test]
+    fn timeout_and_lock_retire_the_prompt_and_its_trust() {
+        let ask = Ask::default();
+        ask.reopen();
+        let mut dismissed = None;
+        assert!(!ask.approve("login", Duration::ZERO, |_| true, |id| dismissed = Some(id)));
+        ask.answer(dismissed.unwrap(), true, true);
+        assert!(!ask.prompts.held().trusted);
+        assert!(!ask.approve("login", Duration::ZERO, |id| {
+            ask.answer(id, true, true);
+            drop(ask.close());
+            ask.reopen();
+            true
+        }, |_| {}));
+        assert!(!ask.prompts.held().trusted);
+        assert!(ask.approve("speed", Duration::ZERO, |id| { ask.answer(id, true, true); true }, |_| {}));
+        assert!(!ask.prompts.held().trusted);
+        assert!(ask.prompts.held().pending.is_empty());
     }
 }

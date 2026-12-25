@@ -5,6 +5,7 @@
 //! - a random 32-byte vault key, stored twice: wrapped with `kek`, and wrapped with a key derived
 //!   from the printed recovery key;
 //! - each entry is XChaCha20-Poly1305 under the vault key with a random 24-byte nonce.
+//!
 //! The AAD ties every blob to this vault and to its role, so blobs can't be swapped around.
 //! Nothing in the file is readable without the password or the recovery key, addresses included.
 //!
@@ -98,6 +99,7 @@ pub struct Kdf {
     pub p: u32,
 }
 pub const DEFAULT_KDF: Kdf = Kdf { m_kib: 262_144, t: 3, p: 1 };
+pub(crate) const MAX_KDF_MEMORY_KIB: u32 = 1_048_576;
 
 #[derive(Serialize, Deserialize, Clone)]
 pub(crate) struct Sealed {
@@ -357,6 +359,11 @@ const NO_MEMORY: &str = "This PC could not run the password step: not enough fre
 
 /// The slow password step (Argon2id): turns a password and a salt into a master key.
 pub(crate) fn stretch(password: &str, salt: &[u8], kdf: Kdf) -> Result<Secret, String> {
+    // Enforce the file and backup limit at the allocation site too. Some systems allow
+    // reservations much larger than physical memory and fail only as each page is touched.
+    if kdf.m_kib > MAX_KDF_MEMORY_KIB {
+        return Err("The password settings are not valid.".into());
+    }
     let params = Params::new(kdf.m_kib, kdf.t, kdf.p, Some(32)).map_err(|_| "The password settings are not valid.")?;
     let mut out = Secret::blank();
     // The memory the step works in is ours, so that it is wiped when the step is done: the
@@ -400,7 +407,7 @@ pub(crate) fn to_secret(bytes: &[u8]) -> Option<Secret> {
 
 pub(crate) fn recovery_text(bytes: &[u8; RECOVERY_BYTES]) -> String {
     // 20 bytes = 160 bits = 32 base32 characters, shown as 8 groups of 4.
-    let (mut out, mut acc, mut bits) = (String::new(), 0u32, 0u32);
+    let (mut out, mut acc, mut bits) = (String::with_capacity(32 + 7), 0u32, 0u32);
     for &b in bytes {
         acc = (acc << 8) | b as u32;
         bits += 8;
@@ -428,7 +435,8 @@ pub(crate) fn recovery_bytes(text: &str) -> Option<Zeroizing<[u8; RECOVERY_BYTES
             n += 1;
         }
     }
-    (n == RECOVERY_BYTES).then_some(out)
+    // A 33rd digit leaves five spare bits without producing another byte.
+    (n == RECOVERY_BYTES && bits == 0).then_some(out)
 }
 
 fn aad(vault_id: &str, role: &str) -> String {
@@ -514,12 +522,20 @@ impl Vault {
     /// keys in it now and the waiting records it holds. This PC remembers the counter. Returns
     /// the SHA-256 of the file as written.
     fn stamp(path: &Path, seen: &Option<PathBuf>, o: &mut Open) -> Result<[u8; 32], String> {
-        o.counter += 1;
-        let state = State { n: o.counter, ids: fingerprint(&o.file), waiting: waiting_ids(&o.file), wraps: wraps(&o.file) };
+        let n = o.counter.checked_add(1).ok_or("The vault save counter is full.")?;
+        let state = State { n, ids: fingerprint(&o.file), waiting: waiting_ids(&o.file), wraps: wraps(&o.file) };
         let plain = serde_json::to_vec(&state).expect("plain data always serializes");
-        o.file.state = Some(seal(&o.key, &aad(&o.file.vault_id, "state"), &plain));
-        let written = Self::replace(path, o)?;
-        remember(seen, &o.file.vault_id, Some(o.counter));
+        let old = o.file.state.replace(seal(&o.key, &aad(&o.file.vault_id, "state"), &plain));
+        // A failed acceptance must not leave a fresh stamp for a later flush to write.
+        let written = match Self::replace(path, o) {
+            Ok(written) => written,
+            Err(e) => {
+                o.file.state = old;
+                return Err(e);
+            }
+        };
+        o.counter = n;
+        remember(seen, &o.file.vault_id, Some(n));
         Ok(written)
     }
 
@@ -540,12 +556,26 @@ impl Vault {
         let o = self.open.as_mut().ok_or("The vault is locked.")?;
         // Entries that did not open are set apart, so they are warned about once and not forever.
         let whole: HashSet<&str> = o.entries.iter().map(|s| s.id.as_str()).collect();
-        let (good, bad): (Vec<_>, Vec<_>) = std::mem::take(&mut o.file.entries).into_iter().partition(|fe| whole.contains(fe.id.as_str()));
-        o.file.entries = good;
-        o.file.damaged.extend(bad);
-        Self::stamp(&self.path, &self.seen, o)?;
+        let mut moved = Vec::new();
+        let old_len = o.file.damaged.len();
+        for (i, fe) in std::mem::take(&mut o.file.entries).into_iter().enumerate() {
+            if whole.contains(fe.id.as_str()) {
+                o.file.entries.push(fe);
+            } else {
+                moved.push(i);
+                o.file.damaged.push(fe);
+            }
+        }
+        if let Err(e) = Self::stamp(&self.path, &self.seen, o) {
+            for (i, fe) in moved.into_iter().zip(o.file.damaged.drain(old_len..)) {
+                o.file.entries.insert(i, fe);
+            }
+            return Err(e);
+        }
         // Only once the file really is the current save.
         o.pending = false;
+        o.unsaved = 0;
+        o.saved_at = Some(Instant::now());
         Ok(())
     }
 
@@ -569,7 +599,7 @@ impl Vault {
         // Settings no version of the app writes: a file that asks for a gigabyte and more would
         // only bring the app down.
         let k = &file.kdf;
-        if !(1..=1_048_576).contains(&k.m_kib) || !(1..=10).contains(&k.t) || !(1..=4).contains(&k.p) {
+        if !(1..=MAX_KDF_MEMORY_KIB).contains(&k.m_kib) || !(1..=10).contains(&k.t) || !(1..=4).contains(&k.p) {
             return Err("The vault file is damaged.".into());
         }
         Ok((file, Sha256::digest(&text).into()))
@@ -641,15 +671,16 @@ impl Vault {
     /// (a vault from another PC, a backup put back, a sync tool), that one may be the only copy
     /// of somebody's keys: it is moved aside under a new name first, never overwritten.
     fn replace(path: &Path, o: &mut Open) -> Result<[u8; 32], String> {
-        let ours = match Self::look(path) {
-            Ok(bytes) => o.written.is_some_and(|w| Sha256::digest(&bytes)[..] == w[..]),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-            Err(e) => return Err(format!("Could not save the vault file: {e}")),
-        };
-        if !ours {
-            Self::put_aside(path, "replaced")?;
-        }
-        let written = Self::write(path, &o.file)?;
+        let written = Self::write(path, &o.file, || {
+            match Self::look(path) {
+                Ok(bytes) if !o.written.is_some_and(|w| Sha256::digest(&bytes)[..] == w[..]) => {
+                    Self::put_aside(path, "replaced")?;
+                }
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("Could not save the vault file: {e}")),
+                _ => {}
+            }
+            Ok(())
+        })?;
         o.written = Some(written);
         Ok(written)
     }
@@ -657,9 +688,24 @@ impl Vault {
     /// Renames the vault file to `vault.<why>-<time>.json`, next to where it was.
     fn put_aside(path: &Path, why: &str) -> Result<PathBuf, String> {
         let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
-        let to = path.with_file_name(format!("vault.{why}-{ms}.json"));
-        fs::rename(path, &to).map_err(|e| format!("Could not move the vault file aside: {e}"))?;
-        Ok(to)
+        let err = |e: std::io::Error| format!("Could not move the vault file aside: {e}");
+        let mut at = ms;
+        loop {
+            let to = path.with_file_name(format!("vault.{why}-{at}.json"));
+            // Reserve the name. A repeated timestamp must never replace a previous backup.
+            match fs::File::create_new(&to) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => at += 1,
+                Err(e) => return Err(err(e)),
+                Ok(reserved) => {
+                    drop(reserved);
+                    if let Err(e) = fs::rename(path, &to) {
+                        let _ = fs::remove_file(&to);
+                        return Err(err(e));
+                    }
+                    return Ok(to);
+                }
+            }
+        }
     }
 
     /// For someone who has lost both the password and the recovery key: the vault file is moved
@@ -676,8 +722,9 @@ impl Vault {
     }
 
     /// Writes to a temporary file first and then swaps it in, so a crash can't leave half a vault.
-    /// Returns the SHA-256 of the file as written.
-    fn write(path: &Path, file: &VaultFile) -> Result<[u8; 32], String> {
+    /// Finish the temporary file before moving another file aside. Recheck the destination
+    /// on each rename attempt in case a sync tool changed it while we waited.
+    fn write(path: &Path, file: &VaultFile, before_swap: impl Fn() -> Result<(), String>) -> Result<[u8; 32], String> {
         let err = |e: std::io::Error| format!("Could not save the vault file: {e}");
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir).map_err(err)?;
@@ -685,22 +732,26 @@ impl Vault {
         let bytes = serde_json::to_vec_pretty(file).expect("the vault file always serializes");
         let tmp = path.with_extension("tmp");
         let mut f = fs::File::create(&tmp).map_err(err)?;
-        f.write_all(&bytes).map_err(err)?;
-        f.sync_all().map_err(err)?;
+        let staged = f.write_all(&bytes).and_then(|()| f.sync_all()).map_err(err);
         drop(f);
-        // A virus scanner or a sync tool can hold the old file for a moment: a few tries.
-        let mut tries = 0;
-        loop {
-            match fs::rename(&tmp, path) {
-                Ok(()) => break,
-                Err(e) if tries >= 9 => return Err(err(e)),
-                Err(_) => {
-                    tries += 1;
-                    std::thread::sleep(Duration::from_millis(100));
+        let result = staged.and_then(|()| {
+            let mut tries = 0;
+            loop {
+                before_swap()?;
+                match fs::rename(&tmp, path) {
+                    Ok(()) => return Ok(Sha256::digest(&bytes).into()),
+                    Err(e) if tries >= 9 => return Err(err(e)),
+                    Err(_) => {
+                        tries += 1;
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
                 }
             }
+        });
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
         }
-        Ok(Sha256::digest(&bytes).into())
+        result
     }
 
     /// The file's keys, and whether any of them could not be read. One bad entry must not keep
@@ -956,11 +1007,13 @@ impl Vault {
     /// last. If another file is there now (a backup put back, a sync tool), the hunt leaves it
     /// alone and keeps its finds in memory for the next unlock.
     fn write_guard(path: &Path, g: &mut Guard) -> Result<(), String> {
-        let ours = fs::read(path).ok().is_some_and(|bytes| Sha256::digest(&bytes)[..] == g.written[..]);
-        if !ours {
-            return Err("The vault file was changed while the vault was locked, so the hunt is not writing to it. Unlock the vault and its finds join it.".into());
-        }
-        g.written = Self::write(path, &g.file)?;
+        g.written = Self::write(path, &g.file, || {
+            let ours = fs::read(path).ok().is_some_and(|bytes| Sha256::digest(&bytes)[..] == g.written[..]);
+            if !ours {
+                return Err("The vault file was changed while the vault was locked, so the hunt is not writing to it. Unlock the vault and its finds join it.".into());
+            }
+            Ok(())
+        })?;
         g.unsaved = 0;
         g.saved_at = Some(Instant::now());
         Ok(())
@@ -986,7 +1039,7 @@ impl Vault {
         let recovery = Zeroizing::new(random::<RECOVERY_BYTES>());
         let sealed = seal(&derive(&recovery[..], "vanityvault/v1/recovery"), &aad(&o.file.vault_id, "key/recovery"), &o.key[..]);
         let old = std::mem::replace(&mut o.file.key_by_recovery, sealed);
-        if let Err(e) = Self::save(&self.path, &self.seen, o) {
+        if let Err(e) = Self::commit(&self.path, &self.seen, o) {
             // Nobody gets to see the new key, so the old one has to stay the one that works.
             o.file.key_by_recovery = old;
             return Err(e);
@@ -1043,14 +1096,22 @@ impl Vault {
     /// be made.
     pub fn destroy(&mut self, password: &str) -> Result<(), String> {
         self.check(password)?;
-        // The open vault's own id, not whatever file is on disk now.
-        let vault_id = match &self.open {
-            Some(o) => o.file.vault_id.clone(),
-            None => self.read()?.0.vault_id,
+        // A sync tool may have put a different file here since the user opened this one.
+        let (vault_id, expected) = match (&self.open, &self.guard) {
+            (Some(o), _) => (o.file.vault_id.clone(), o.written),
+            (_, Some(g)) => (g.file.vault_id.clone(), Some(g.written)),
+            _ => (self.read()?.0.vault_id, None),
         };
+        if let Some(expected) = expected {
+            let bytes = Self::look(&self.path).map_err(|e| format!("Could not check the vault file: {e}"))?;
+            if Sha256::digest(bytes)[..] != expected[..] {
+                return Err("The vault file changed. Nothing was deleted from this PC. Check the file and reopen the vault first.".into());
+            }
+        }
+        // A filesystem error must leave the vault and any waiting finds available for retry.
+        fs::remove_file(&self.path).map_err(|e| format!("Could not delete the vault file: {e}"))?;
         self.open = None;
         self.guard = None;
-        fs::remove_file(&self.path).map_err(|e| format!("Could not delete the vault file: {e}"))?;
         remember(&self.seen, &vault_id, None);
         Ok(())
     }
@@ -1061,7 +1122,13 @@ impl Vault {
     /// the change is still in the open vault, and the next save, the lock or closing the app
     /// tries again (`flush`).
     fn save(path: &Path, seen: &Option<PathBuf>, o: &mut Open) -> Result<(), String> {
-        o.unsaved += 1;
+        o.unsaved = o.unsaved.max(1);
+        Self::commit(path, seen, o)
+    }
+
+    /// A caller that rolls its change back on failure uses this directly. Only changes that
+    /// were already waiting before the attempt should still be marked as unsaved.
+    fn commit(path: &Path, seen: &Option<PathBuf>, o: &mut Open) -> Result<(), String> {
         if o.pending {
             // An unanswered warning stays: the old state record no longer fits the file, so the
             // next opening warns again.
@@ -1131,6 +1198,20 @@ impl Vault {
         Self::save(&path, &self.seen, o)
     }
 
+    /// A local-only forget can be retried. If saving fails, preserve the account and
+    /// its exclusions. A completed server-side deletion still uses set_cloud_account.
+    pub fn forget_cloud_account(&mut self) -> Result<(), String> {
+        let o = self.open.as_mut().ok_or("The vault is locked.")?;
+        let account = o.file.cloud.take();
+        let marks = o.file.local_only.take();
+        if let Err(e) = Self::commit(&self.path, &self.seen, o) {
+            o.file.cloud = account;
+            o.file.local_only = marks;
+            return Err(e);
+        }
+        Ok(())
+    }
+
     /// The keys the user took out of VanityCloud on purpose while keeping them on this PC.
     /// Automatic backup does not send these again. Empty while the vault is locked.
     pub fn local_only(&self) -> HashSet<String> {
@@ -1166,8 +1247,13 @@ impl Vault {
         if marks == before {
             return Ok(());
         }
+        let previous = o.file.local_only.take();
         Self::set_marks(o, &marks);
-        Self::save(&path, &self.seen, o)
+        if let Err(e) = Self::commit(&path, &self.seen, o) {
+            o.file.local_only = previous;
+            return Err(e);
+        }
+        Ok(())
     }
 
     pub fn list(&self) -> Vec<EntryView> {
@@ -1331,7 +1417,7 @@ impl Vault {
                 Self::set_marks(o, &marks);
             }
         }
-        if let Err(e) = Self::save(&path, &self.seen, o) {
+        if let Err(e) = Self::commit(&path, &self.seen, o) {
             for (i, s) in live_gone {
                 o.entries.insert(i, s);
             }
@@ -1376,6 +1462,39 @@ mod tests {
         let public = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
         let view = EntryView { address: bs58::encode(public).into_string(), prefix_len: 3, suffix_len: 0, tries: 42, at: 1_700_000_000_000 };
         Entry { view, seed }
+    }
+
+    #[test]
+    fn a_recovery_key_needs_exactly_32_digits_ignoring_separators() {
+        let bytes = [9; RECOVERY_BYTES];
+        let code = recovery_text(&bytes);
+        assert_eq!(code.len(), 39);
+        let spaced = code.to_ascii_lowercase().replace('-', " \n");
+        assert_eq!(*recovery_bytes(&spaced).unwrap(), bytes);
+        assert!(recovery_bytes(&code[..code.len() - 1]).is_none());
+        assert!(recovery_bytes(&format!("{code}A")).is_none());
+    }
+
+    #[test]
+    fn a_score_three_password_still_opens_an_old_vault_but_cannot_be_set_again() {
+        const LEGACY: &str = "TestMeNow!";
+        assert_eq!(strength(LEGACY).score, 3);
+        let s = Scratch::new("legacy-password");
+        let mut v = s.vault();
+        assert!(v.create(LEGACY, FAST).is_err());
+        let recovery = v.create(PW, FAST).unwrap();
+        v.add(entry(1)).unwrap();
+        assert!(v.recover(&recovery, LEGACY, FAST).is_err());
+
+        // Model a file saved by 0.4.0 with its old password policy.
+        let o = v.open.as_mut().unwrap();
+        let kek = derive(&master_key(LEGACY, &o.file.kdf).unwrap()[..], "vanityvault/v1/kek");
+        o.file.key_by_password = seal(&kek, &aad(&o.file.vault_id, "key/password"), &o.key[..]);
+        Vault::stamp(&v.path, &v.seen, o).unwrap();
+        v.lock().unwrap();
+        assert_eq!(v.unlock(LEGACY).unwrap(), Opened::Open);
+        v.check(LEGACY).unwrap();
+        assert_eq!(v.list(), vec![entry(1).view]);
     }
 
     #[test]
@@ -1501,7 +1620,12 @@ mod tests {
         v.create(PW, FAST).unwrap();
         v.add(entry(1)).unwrap();
         fs::write(s.0.join("vault.json"), &foreign).unwrap();
-        v.add(entry(2)).unwrap();
+        // If staging our next save fails, the other file stays at its original path.
+        let tmp = s.0.join("vault.tmp");
+        fs::create_dir(&tmp).unwrap();
+        assert!(v.add(entry(2)).is_err());
+        assert_eq!(fs::read(s.0.join("vault.json")).unwrap(), foreign);
+        fs::remove_dir(tmp).unwrap();
         v.add(entry(3)).unwrap();
         v.lock().unwrap();
 
@@ -1719,9 +1843,11 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_password_step_is_an_error_and_not_a_crash() {
-        // More memory than any PC has.
-        assert!(stretch(PW, &[1; 16], Kdf { m_kib: u32::MAX, t: 1, p: 1 }).is_err());
+    fn an_oversized_password_step_is_rejected_before_allocation() {
+        assert_eq!(
+            stretch(PW, &[1; 16], Kdf { m_kib: MAX_KDF_MEMORY_KIB + 1, t: 1, p: 1 }).err().as_deref(),
+            Some("The password settings are not valid.")
+        );
     }
 
     #[test]
@@ -1751,8 +1877,8 @@ mod tests {
         let e = entry(7);
         let address = e.view.address.clone();
         v.add(e).unwrap();
-        assert_eq!(v.delete_many(&[address.clone()]).unwrap(), 1);
-        assert!(v.delete_many(&[address.clone()]).is_err());
+        assert_eq!(v.delete_many(std::slice::from_ref(&address)).unwrap(), 1);
+        assert!(v.delete_many(std::slice::from_ref(&address)).is_err());
         let mut v = s.vault();
         v.unlock(PW).unwrap();
         assert!(v.list().is_empty());
@@ -1774,6 +1900,7 @@ mod tests {
         fs::remove_file(&file).unwrap();
         fs::create_dir(&file).unwrap();
         assert!(v.delete_many(&[before[1].clone()]).is_err());
+        assert!(!v.unwritten());
         // The key is still there, in its old place, with its mark.
         let now: Vec<String> = v.list().into_iter().map(|e| e.address).collect();
         assert_eq!(now, before);
@@ -1804,20 +1931,20 @@ mod tests {
         assert!(v.local_only().is_empty());
         v.unlock(PW).unwrap();
         assert_eq!(v.local_only().len(), 2);
-        v.set_local_only(&[a.clone()], false).unwrap();
-        v.delete_many(&[b.clone()]).unwrap();
+        v.set_local_only(std::slice::from_ref(&a), false).unwrap();
+        v.delete_many(std::slice::from_ref(&b)).unwrap();
         let mut v = s.vault();
         v.unlock(PW).unwrap();
         assert!(v.local_only().is_empty());
         // The marks belong to one account's backup: remembering the same account again keeps
         // them, another account or none drops them.
         v.set_cloud_account(Some(("ted.vault.test", "0123abcd"))).unwrap();
-        v.set_local_only(&[a.clone()], true).unwrap();
+        v.set_local_only(std::slice::from_ref(&a), true).unwrap();
         v.set_cloud_account(Some(("ted.vault.test", "0123abcd"))).unwrap();
         assert_eq!(v.local_only().len(), 1);
         v.set_cloud_account(Some(("ted.vault.test", "ffff0000"))).unwrap();
         assert!(v.local_only().is_empty());
-        v.set_local_only(&[a.clone()], true).unwrap();
+        v.set_local_only(std::slice::from_ref(&a), true).unwrap();
         v.set_cloud_account(None).unwrap();
         assert!(v.local_only().is_empty());
     }
@@ -1860,6 +1987,105 @@ mod tests {
         v.unlock(PW).unwrap();
         let left: Vec<String> = v.list().into_iter().map(|e| e.address).collect();
         assert_eq!(left, vec![a[1].clone()]);
+    }
+
+    #[test]
+    fn failed_forget_preserves_account_and_exclusions_on_later_save() {
+        let s = Scratch::new("failed-forget");
+        let mut v = s.vault();
+        v.create(PW, FAST).unwrap();
+        v.add(entry(1)).unwrap();
+        v.set_cloud_account(Some(("tester", "abc"))).unwrap();
+        v.set_local_only(&[entry(1).view.address], true).unwrap();
+        let tmp = s.0.join("vault.tmp");
+        fs::create_dir(&tmp).unwrap();
+        assert!(v.forget_cloud_account().is_err());
+        fs::remove_dir(&tmp).unwrap();
+        v.add(entry(2)).unwrap();
+        v.lock().unwrap();
+        v.unlock(PW).unwrap();
+        assert_eq!(v.cloud_account().as_deref(), Some("tester"));
+        assert_eq!(v.local_only(), HashSet::from([entry(1).view.address]));
+        v.forget_cloud_account().unwrap();
+        v.lock().unwrap();
+        v.unlock(PW).unwrap();
+        assert!(v.cloud_account().is_none() && v.local_only().is_empty());
+    }
+
+    #[test]
+    fn failed_writes_do_not_leave_a_new_stamp_or_an_unconfirmed_mark() {
+        let s = Scratch::new("failed-stamp");
+        let mut v = s.vault();
+        v.create(PW, FAST).unwrap();
+        v.add(entry(1)).unwrap();
+        let snapshot = |v: &Vault| {
+            let o = v.open.as_ref().unwrap();
+            (o.counter, o.unsaved, serde_json::to_vec(&o.file).unwrap())
+        };
+        let before = snapshot(&v);
+        let tmp = s.0.join("vault.tmp");
+        fs::create_dir(&tmp).unwrap();
+        assert!(v.renew_recovery(PW).is_err());
+        assert_eq!(snapshot(&v), before);
+        assert!(v.set_local_only(&[entry(1).view.address], true).is_err());
+        assert_eq!(snapshot(&v), before);
+        assert!(v.lock_for_hunt().is_err());
+        assert_eq!(snapshot(&v), before);
+        // An unrelated new find already awaiting a save must stay queued after rollback.
+        assert!(v.add(entry(2)).is_err());
+        let queued = snapshot(&v);
+        assert!(v.delete_many(&[entry(1).view.address]).is_err());
+        assert_eq!(snapshot(&v), queued);
+        fs::remove_dir(tmp).unwrap();
+        v.lock().unwrap();
+        assert_eq!(v.unlock(PW).unwrap(), Opened::Open);
+        assert_eq!(v.list().len(), 2);
+        assert!(v.local_only().is_empty());
+    }
+
+    #[test]
+    fn a_failed_accept_keeps_the_warning_through_a_later_flush() {
+        let s = Scratch::new("failed-accept");
+        let mut v = s.vault();
+        v.create(PW, FAST).unwrap();
+        v.add(entry(1)).unwrap();
+        v.lock().unwrap();
+        edit_file(&s, |f| f["entries"][0]["ct"] = "".into());
+        assert_eq!(v.unlock(PW).unwrap(), Opened::Damaged);
+        let tmp = s.0.join("vault.tmp");
+        fs::create_dir(&tmp).unwrap();
+        assert!(v.add(entry(2)).is_err());
+        assert!(v.accept().is_err());
+        fs::remove_dir(tmp).unwrap();
+        v.lock().unwrap();
+        assert_eq!(v.unlock(PW).unwrap(), Opened::Damaged);
+        assert_eq!(v.list(), vec![entry(2).view]);
+        v.accept().unwrap();
+        assert!(!v.unwritten());
+        v.lock().unwrap();
+        assert_eq!(v.unlock(PW).unwrap(), Opened::Open);
+    }
+
+    #[test]
+    fn failed_destroy_preserves_the_open_vault_and_unsaved_finds() {
+        let s = Scratch::new("failed-destroy");
+        let mut v = s.vault();
+        v.create(PW, FAST).unwrap();
+        let path = s.0.join("vault.json");
+        let saved = fs::read(&path).unwrap();
+        v.add(entry(1)).unwrap();
+        v.add_soon(entry(2)).unwrap();
+        fs::write(&path, &saved).unwrap();
+        assert!(v.destroy(PW).is_err());
+        assert_eq!(fs::read(&path).unwrap(), saved);
+        assert_eq!(v.status(), "open");
+        assert_eq!(v.list().len(), 2);
+        fs::remove_file(&path).unwrap();
+        assert!(v.destroy(PW).is_err());
+        assert_eq!(v.status(), "open");
+        v.lock().unwrap();
+        assert_eq!(v.unlock(PW).unwrap(), Opened::Open);
+        assert_eq!(v.list().len(), 2);
     }
 
     #[test]
@@ -1914,7 +2140,7 @@ mod tests {
         assert_eq!(on_disk(&s), 202);
         v.add_soon(entry(203)).unwrap();
         let first = v.list().last().unwrap().address.clone();
-        v.delete_many(&[first.clone()]).unwrap();
+        v.delete_many(std::slice::from_ref(&first)).unwrap();
         assert_eq!(on_disk(&s), 202);
         // ...with a flush, and with locking the vault.
         v.add_soon(entry(204)).unwrap();
@@ -2081,8 +2307,8 @@ mod tests {
         // Locked means locked: nothing from before the lock can be read or listed.
         assert!(v.list().is_empty());
         assert!(v.secret_base58(&old_address).is_err());
-        assert!(v.copies(&[old_address.clone()]).is_err());
-        assert!(v.delete_many(&[old_address.clone()]).is_err());
+        assert!(v.copies(std::slice::from_ref(&old_address)).is_err());
+        assert!(v.delete_many(std::slice::from_ref(&old_address)).is_err());
 
         let (a, b) = (entry(9), entry(11));
         let (address_a, secret_a) = (a.view.address.clone(), bs58::encode(&a.keypair()[..]).into_string());
@@ -2255,7 +2481,7 @@ mod tests {
         let mut v = s.vault();
         assert_eq!(v.unlock(PW).unwrap(), Opened::Open);
         let gone = entry(9).view.address;
-        v.delete_many(&[gone.clone()]).unwrap();
+        v.delete_many(std::slice::from_ref(&gone)).unwrap();
         v.lock().unwrap();
         edit_file(&s, |f| f["waiting"] = old);
         let mut v = s.vault();

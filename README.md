@@ -121,14 +121,16 @@ Get-AuthenticodeSignature .\VanityVault_0.4.1_x64-setup.exe | Format-List
   open one, the app renames it to `vault.replaced-<time>.json` in the same folder when it saves,
   locks or closes, and writes its own. If you have lost both the password and the recovery key, "Lost both? Start a new vault"
   renames the old file to `vault.set-aside-<time>.json`. Neither is ever deleted, except by you.
-- **One damaged key doesn't lock up the rest.** If a part of the file can't be read, the app says so
-  and opens the keys that can. An unreadable key stays in the file, unused. (An unreadable find that
-  was still waiting for your unlock is not kept: the app says the file was changed.)
-- **Locking the vault signs the backup out.** The backup's session holds opened keys of its own,
-  so every lock drops it. Automatic backup sends every key the backup lacks, older ones included, except those you
-  removed from VanityCloud yourself on this PC with this version: they stay on this PC until you back them up by hand. With
-  automatic backup on, finds made after a lock stay on this PC
-  until you sign in again; the Backup tab then says "sign in", and signing in sends them.
+- **One damaged key doesn't lock up the rest.** VanityVault warns you about unreadable entries
+  and opens the ones it can read. After you accept the warning, it keeps the unreadable entries
+  separately in the vault file. Keep an untouched copy before opening a damaged vault in an older
+  version. Older versions can drop those entries when saving. Unreadable finds that were still
+  waiting for an unlock are discarded with a warning.
+- **Locking the vault signs the backup out.** New finds stay on this PC until you sign in again.
+  Automatic backup includes older missing keys. If you remove a cloud copy here, that key stays
+  local until you back it up by hand or forget, delete or change the linked account. This applies
+  to each approved batch. Canceling a later batch leaves the earlier ones in place. If a reply
+  goes missing, check the Vault for the current backup list before deleting a local copy.
 - **An online backup nobody else can read.** VanityCloud, the optional free backup, has its own
   VanityCloud password and VanityCloud recovery key. Each key is locked on your PC before it is
   uploaded, so the server only ever gets locked boxes and a sign-in proof, which signs in to the account but cannot open a key. The app
@@ -136,9 +138,9 @@ Get-AuthenticodeSignature .\VanityVault_0.4.1_x64-setup.exe | Format-List
 - **The backup is as strong as its password.** The server keeps what it needs to check a sign-in,
   so whoever holds the server's data could try passwords against it, each try costing the full
   password step (Argon2id, 256 MiB). A long, unique VanityCloud password makes that hopeless; a
-  weak one does not. For the vault and for VanityCloud, the app takes only passwords that reach the
-  top score, 4 of 4, of the `zxcvbn` strength estimate, and it refuses a server
-  that asks for a cheaper password step than its own (`MIN_KDF` in `backup.rs`).
+  weak one does not. New and replacement passwords for both the vault and VanityCloud must score
+  4 out of 4 on the `zxcvbn` strength estimate. Your existing 0.4.0 password still works.
+  The app refuses a server that asks for a cheaper password step than its own (`MIN_KDF` in `backup.rs`).
 - **What the server does see.** Your username, how many boxes you have and when they were stored,
   when you last signed in, and, as any server does, the address you connect from. To slow down
   password guessing it counts tries per network under a keyed hash, and clears those counts within
@@ -278,22 +280,28 @@ hunt started meanwhile runs on the processor and switches by itself, and later s
 
 ### Tests
 
-The tests sit next to the code they check, at the bottom of each file in `app/src-tauri/src`.
+The Rust tests sit next to the code they check in `app/src-tauri/src`. The interface tests
+use simulated replies to check how the Backup and Vault screens handle delayed operations.
 
 ```sh
-cd app/src-tauri
-cargo test --release                  # the vault, the backup, patterns and hunt lists
-cargo test --release -- --ignored     # the checks that need a graphics card
+cd app
+npm ci
+node --test test/cloud.test.mjs
+npm run check
+npm run build
+cd src-tauri
+cargo test --release --locked
+cargo test --release --locked gpu::tests:: -- --ignored   # requires a graphics card
 cd ../../api
 npm ci
-node test/run.mjs                     # the server, against a throwaway database on your PC
+node test/run.mjs
 ```
 
-The app's tests write only inside `target/`, and the server's only inside `api/.wrangler/`. None opens a real
-vault or touches your clipboard. GitHub runs the first and the
-last of these on every push to `main` and on every pull request (`test.yml`), and nothing is
-attested for a commit, and no installer built, unless that run is green (`build.yml` checks). GitHub's machines have
-no graphics card, so the card checks are run on a real one before each release.
+The Rust tests use disposable vaults in `target/` and a separate Windows clipboard.
+The server checks use a local database under `api/.wrangler/`. GitHub runs the interface,
+ordinary Rust and server checks on pushes to `main` and on pull requests. The release workflow
+requires a successful test run for the same commit. The graphics card checks run separately
+on a real card before release.
 
 ## License
 

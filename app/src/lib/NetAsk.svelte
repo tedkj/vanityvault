@@ -18,8 +18,16 @@
   );
 
   $effect(() => engine.onNetAsk((a) => (queue = [...queue, a])));
-  // The vault locked: the core has answered every waiting question with "don't send".
-  $effect(() => engine.onLocked(() => ((queue = []), (trust = false))));
+  // Retire only the matching request. A late timeout must never dismiss the next one.
+  function dismiss(id?: number) {
+    if (id === undefined || cur?.id === id) {
+      view = 'explained';
+      trust = false;
+    }
+    queue = id === undefined ? [] : queue.filter((a) => a.id !== id);
+  }
+  $effect(() => engine.onNetDismiss(dismiss));
+  $effect(() => engine.onLocked(() => dismiss()));
 
   const plural = (n: number) => `${n} ${n === 1 ? 'key' : 'keys'}`;
   function what(a: NetAsk, b: Record<string, unknown>): [string, string] {
@@ -33,8 +41,8 @@
       case 'password': return ['Change your VanityCloud password', 'A proof of your current VanityCloud password and keys made on this PC from the new one. Neither password is in here.'];
       case 'recovery': return ['Replace your VanityCloud recovery key', 'A proof of your VanityCloud password, and keys made on this PC from the new recovery key. Neither the password nor the recovery key is in here.'];
       case 'account/delete': return ['Delete your backup account', 'A proof of your VanityCloud password. The VanityCloud server then deletes the account and every box in it.'];
-      case 'entries/put': return [`Back up ${plural(n('entries'))}`, 'Each key travels as a locked box. Only your password opens it.'];
-      case 'entries/delete': return [`Remove ${plural(n('ids'))} from the backup`, 'The box ids only. Your vault on this PC is not touched.'];
+      case 'entries/put': return [`Back up ${plural(n('entries'))}`, 'Each key travels as a locked box. Your VanityCloud password or recovery key opens it on your PC.'];
+      case 'entries/delete': return [`Remove ${plural(n('ids'))} from the backup`, 'Only the box IDs are sent. Your local keys stay on this PC.'];
       case 'speed': return ["Share this card's speed", 'Your graphics card, its driver, the app version and the speeds measured on this PC. No account, and nothing about you, your vault or your keys.'];
       default: return ['A request to the VanityCloud server', 'The full request is below.'];
     }
@@ -64,15 +72,10 @@
     if (!cur) return;
     // A shared card speed is a one-off: the tick is not offered for it and does not apply to it.
     const always = ok && trust && cur.path !== 'speed';
-    engine.netAnswer(cur.id, ok, always);
-    queue = queue.slice(1);
-    view = 'explained';
-    // Once trusted, the core stops asking; anything already waiting goes the same way. Not a
-    // shared card speed: that one is always shown.
-    if (always) {
-      queue.filter((a) => a.path !== 'speed').forEach((a) => engine.netAnswer(a.id, true, true));
-      queue = queue.filter((a) => a.path === 'speed');
-    }
+    // Only the core applies trust, after it consumes an answer to a live request.
+    const id = cur.id;
+    engine.netAnswer(id, ok, always);
+    dismiss(id);
   }
   const onKey = (e: KeyboardEvent) => cur && e.key === 'Escape' && answer(false);
 </script>
@@ -126,7 +129,7 @@ Authorization: Bearer (your session pass, hidden){/if}
             </div>
             <p class="raw-note">
               The last block is the message itself, exactly as it is sent. The lines above it go along with every request.
-              {#if PROOFS.some((k) => k in body)}Don't share a picture of this view: the proof in it signs in to your account.{/if}
+              {#if PROOFS.some((k) => k in body)}Keep this view private. The proofs can authorize account access or changes.{/if}
             </p>
           {/if}
         </div>

@@ -8,6 +8,16 @@
 
   let { entries, onOpenVault, onAuto }: { entries: Entry[]; onOpenVault: () => void; onAuto: () => void } = $props();
   let auto = $state(prefs.autoBackup);
+  let autoError = $state('');
+  function setAuto(box: HTMLInputElement) {
+    const wanted = box.checked;
+    prefs.autoBackup = wanted;
+    auto = prefs.autoBackup;
+    // A failed write leaves state unchanged, so reset the native checkbox too.
+    box.checked = auto;
+    autoError = auto === wanted ? '' : `Could not save this setting. Automatic backup is still ${auto ? 'on' : 'off'}.`;
+    if (wanted && auto) onAuto();
+  }
 
   type Mode = 'intro' | 'create' | 'signin' | 'forgot';
 
@@ -24,6 +34,7 @@
   // The vault password, asked whenever an account is tied to this vault or the tie is cut: a new
   // account, an account the vault does not remember yet, and forgetting the remembered one.
   let vaultPw = $state('');
+  let forgetPw = $state('');
   const tying = $derived(
     mode === 'create' || ((mode === 'signin' || mode === 'forgot') && (name.trim().toLowerCase() !== cloud.remembered || !cloud.marked)),
   );
@@ -37,6 +48,7 @@
 
   const setting = $derived(mode === 'create' || mode === 'forgot' || panel === 'password');
   const fresh = $derived(strength.ok && password === confirm);
+  const canSignIn = $derived(!!name.trim() && !!password && (!tying || !!vaultPw) && !busy);
   const here = $derived(new Set(entries.map((e) => e.address)));
   const there = $derived(new Set(cloud.remote.map((e) => e.address)));
   const pcOnly = $derived(entries.filter((e) => !there.has(e.address)).length);
@@ -46,12 +58,14 @@
 
   $effect(() => {
     sync().then(() => {
-      if (cloud.signedIn) load().catch((e) => (err = String(e)));
-    });
+      if (cloud.signedIn) return load();
+    }).catch((e) => (err = String(e)));
   });
   // The server ended the session: straight to sign-in, with the username filled in.
   $effect(() => {
     if (cloud.ended && cloud.signedIn === false && mode === 'intro') {
+      clearFields();
+      panel = '';
       mode = 'signin';
       name = cloud.ended;
     }
@@ -60,8 +74,9 @@
     const p = password;
     if (!setting) return;
     let live = true;
+    strength = { score: 0, ok: false, hint: '' };
     // Rated beside the username, which is public: a password made from it is an easy guess.
-    engine.passwordCheck(p, name.trim().toLowerCase() || username).then((s) => live && (strength = s));
+    engine.passwordCheck(p, panel === 'password' ? username : name.trim().toLowerCase()).then((s) => live && (strength = s));
     return () => (live = false);
   });
 
@@ -69,13 +84,18 @@
     await syncCloud();
     if (!cloud.signedIn) panel = '';
   }
-  function clear() {
-    password = confirm = current = recoveryIn = vaultPw = err = note = '';
+  function clearFields() {
+    password = confirm = current = recoveryIn = vaultPw = forgetPw = '';
     agreed = false;
+    forgetting = false;
+  }
+  function clear() {
+    clearFields();
+    err = note = '';
   }
   function go(m: Mode) {
+    if (busy) return;
     mode = m;
-    forgetting = false;
     if ((m === 'signin' || m === 'forgot') && !name.trim()) name = cloud.remembered;
     clear();
   }
@@ -92,10 +112,11 @@
   };
   const forget = () =>
     run('form', async () => {
-      await engine.backupForget(vaultPw);
+      await engine.backupForget(forgetPw);
+      clearFields();
       await sync();
-      forgetting = false;
-      vaultPw = '';
+      cloud.ended = '';
+      mode = 'intro';
       name = '';
       note = 'Forgotten on this PC. You can make a new VanityCloud account. If the old one still exists, it deletes itself after 24 months without a sign-in.';
     });
@@ -112,9 +133,10 @@
       await fn();
     } catch (e) {
       err = String(e);
-      await sync();
+      await sync().catch(() => {});
+    } finally {
+      busy = '';
     }
-    busy = '';
   }
 
   const create = () =>
@@ -160,6 +182,7 @@
     });
   const signOut = () =>
     run('out', async () => {
+      open('');
       await engine.backupLogout();
       cloud.signedIn = false;
       await sync();
@@ -175,9 +198,9 @@
       takes signing in. If the account still exists, its keys stay in VanityCloud, locked, and the account deletes itself after 24 months without a
       sign-in. Use this when the account is already gone, or you can't get into it any more and want to start a new one.
       <div class="row">
-        <input class="in pw" type="password" bind:value={vaultPw} placeholder="Vault password" use:focus onkeydown={onEnter(forget, !!vaultPw)} />
-        <button class="btn sm danger" disabled={!vaultPw || !!busy} onclick={forget}>Forget it</button>
-        <button class="btn sm" onclick={() => ((forgetting = false), (vaultPw = ''))}>Keep it</button>
+        <input class="in pw" type="password" bind:value={forgetPw} placeholder="Vault password" use:focus onkeydown={onEnter(forget, !!forgetPw)} />
+        <button class="btn sm danger" disabled={!forgetPw || !!busy} onclick={forget}>Forget it</button>
+        <button class="btn sm" disabled={!!busy} onclick={() => ((forgetting = false), (forgetPw = ''))}>Keep it</button>
       </div>
     </div>
   {/if}
@@ -253,11 +276,11 @@
     {#if err}<div class="hint bad" role="alert">{err}</div>{/if}
     {#if cloud.remembered}
       <div class="row top">
-        <button class="btn pri" onclick={() => go('signin')}>Sign in as {cloud.remembered}</button>
-        <button class="btn" onclick={() => go('forgot')}>Forgot the password?</button>
+        <button class="btn pri" disabled={!!busy} onclick={() => go('signin')}>Sign in as {cloud.remembered}</button>
+        <button class="btn" disabled={!!busy} onclick={() => go('forgot')}>Forgot the password?</button>
       </div>
       <p class="known">
-        This vault already has a VanityCloud account, so a new one can't be made here. <button class="link inline" onclick={() => (forgetting = true)}
+        This vault already has a VanityCloud account, so a new one can't be made here. <button class="link inline" disabled={!!busy} onclick={() => (forgetting = true)}
           >Forgot both the password and your VanityCloud recovery key?</button
         >
       </p>
@@ -295,16 +318,25 @@
       <input class="in" bind:value={name} placeholder="Username" spellcheck="false" autocomplete="off" maxlength="32" use:focusIf={!name.trim()} />
       {#if mode === 'forgot'}
         <span class="kt cloud fld">VanityCloud recovery key</span>
-        <input class="in mono" bind:value={recoveryIn} placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX" spellcheck="false" autocomplete="off" use:focusIf={!!name.trim()} />
+        <input
+          class="in mono"
+          bind:value={recoveryIn}
+          placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX"
+          spellcheck="false"
+          autocomplete="off"
+          oncopy={(e) => e.preventDefault()}
+          oncut={(e) => e.preventDefault()}
+          use:focusIf={!!name.trim()}
+        />
       {/if}
       {#if mode === 'signin'}
-        <input class="in" type="password" bind:value={password} placeholder="VanityCloud password" use:focusIf={!!name.trim()} onkeydown={onEnter(enter, !!name && !!password)} />
+        <input class="in" type="password" bind:value={password} placeholder="VanityCloud password" use:focusIf={!!name.trim()} onkeydown={onEnter(enter, canSignIn)} />
       {:else}
         {@render newPassword(mode === 'forgot' ? 'New VanityCloud password' : 'VanityCloud password')}
       {/if}
       {#if tying}
         <span class="kt vault fld">Vault password</span>
-        <input class="in" type="password" bind:value={vaultPw} placeholder="Vault password" />
+        <input class="in" type="password" bind:value={vaultPw} placeholder="Vault password" onkeydown={onEnter(enter, mode === 'signin' && canSignIn)} />
         <div class="hint">Only the owner of this vault decides which account it backs up to, so this step asks for your vault password.</div>
       {/if}
       {#if mode === 'create'}
@@ -320,23 +352,23 @@
         <button class="btn pri" disabled={!name.trim() || !fresh || !agreed || !vaultPw || !!busy} onclick={create}>
           {#if busy}Creating<span class="dots"></span>{:else}Create account{/if}
         </button>
-        <button class="link" onclick={() => go('signin')}>I already have an account</button>
+        <button class="link" disabled={!!busy} onclick={() => go('signin')}>I already have an account</button>
         <p class="known">One VanityCloud account per vault: this PC remembers it, so you're steered back to it if you ever forget it.</p>
       {:else if mode === 'signin'}
-        <button class="btn pri" disabled={!name.trim() || !password || (tying && !vaultPw) || !!busy} onclick={enter}>
+        <button class="btn pri" disabled={!canSignIn} onclick={enter}>
           {#if busy}Signing in<span class="dots"></span>{:else}Sign in{/if}
         </button>
-        <button class="link" onclick={() => go('forgot')}>Forgot the password? Use your VanityCloud recovery key</button>
+        <button class="link" disabled={!!busy} onclick={() => go('forgot')}>Forgot the password? Use your VanityCloud recovery key</button>
         {#if cloud.remembered}
-          <button class="link" onclick={() => (forgetting = true)}>Forgot both the password and your VanityCloud recovery key?</button>
+          <button class="link" disabled={!!busy} onclick={() => (forgetting = true)}>Forgot both the password and your VanityCloud recovery key?</button>
         {:else}
-          <button class="link" onclick={() => go('create')}>Create an account instead</button>
+          <button class="link" disabled={!!busy} onclick={() => go('create')}>Create an account instead</button>
         {/if}
       {:else}
         <button class="btn pri" disabled={!name.trim() || !recoveryIn.trim() || !fresh || (tying && !vaultPw) || !!busy} onclick={enter}>
           {#if busy}Setting it<span class="dots"></span>{:else}Set new password{/if}
         </button>
-        <button class="link" onclick={() => go('signin')}>Back to sign in</button>
+        <button class="link" disabled={!!busy} onclick={() => go('signin')}>Back to sign in</button>
       {/if}
     </div>
     <!-- Outside the narrow form, so the box is as wide as on the other screens. -->
@@ -362,9 +394,10 @@
     {#if err}<div class="hint bad" role="alert">{err}</div>{/if}
     {#if cloud.autoErr}<div class="hint bad" role="alert">{cloud.autoErr}</div>{/if}
     <label class="tick auto">
-      <input type="checkbox" checked={auto} onchange={(e) => ((prefs.autoBackup = auto = e.currentTarget.checked), auto && onAuto())} />
+      <input type="checkbox" checked={auto} onchange={(e) => setAuto(e.currentTarget)} />
       <span>Back up missing keys automatically <em>Every key in the vault that VanityCloud lacks, older ones included, but not keys you removed from VanityCloud here. Each upload still shows the Send window first, unless you've chosen to stop showing it.</em></span>
     </label>
+    {#if autoError}<div class="hint bad" role="alert">{autoError}</div>{/if}
     {#if cloud.unreadable}
       <div class="box">
         <b>{cloud.unreadable} {cloud.unreadable === 1 ? 'box' : 'boxes'} in the backup could not be opened.</b> They were not made by this account's key or were
@@ -375,10 +408,10 @@
     <div class="account">
       <div class="label">Account</div>
       <div class="row">
-        <button class="btn sm" onclick={() => open('password')}>Change password</button>
-        <button class="btn sm" onclick={() => open('recovery')}>New recovery key</button>
+        <button class="btn sm" disabled={!!busy} onclick={() => open('password')}>Change password</button>
+        <button class="btn sm" disabled={!!busy} onclick={() => open('recovery')}>New recovery key</button>
         <button class="btn sm" disabled={!!busy} onclick={signOut}>Sign out</button>
-        <button class="btn sm danger" onclick={() => open('delete')}>Delete account</button>
+        <button class="btn sm danger" disabled={!!busy} onclick={() => open('delete')}>Delete account</button>
       </div>
       {#if panel === 'password'}
         <div class="form inset">
@@ -412,7 +445,7 @@
       <input class="in" type="password" bind:value={current} placeholder="VanityCloud password" use:focus onkeydown={onEnter(deleteAccount, !!current && !busy)} />
       {#if err}<div class="hint bad" role="alert">{err}</div>{/if}
       <div class="row end">
-        <button class="btn" onclick={() => open('')}>Keep it</button>
+        <button class="btn" disabled={!!busy} onclick={() => open('')}>Keep it</button>
         <button class="btn danger" disabled={!current || !!busy} onclick={deleteAccount}>
           {#if busy === 'form'}Deleting<span class="dots"></span>{:else}Delete for good{/if}
         </button>

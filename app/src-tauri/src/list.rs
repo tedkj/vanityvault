@@ -272,7 +272,7 @@ impl Packed {
         let at = |i: usize| d[(addr[i] & 127) as usize];
         if self.starts > 0 {
             let c = at(0) | at(1) << 6 | at(2) << 12;
-            if d[START_BITS + (c >> 5) as usize] >> (c & 31) & 1 == 1 && self.side(c, ENTRIES, self.starts, |i| at(i)) {
+            if d[START_BITS + (c >> 5) as usize] >> (c & 31) & 1 == 1 && self.side(c, ENTRIES, self.starts, at) {
                 return true;
             }
         }

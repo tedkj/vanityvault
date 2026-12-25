@@ -14,7 +14,7 @@
   import Logo from './lib/Logo.svelte';
   import SaveKey from './lib/SaveKey.svelte';
   import { trap } from './lib/focus';
-  import { cloud, newKey, sync, load, reset } from './lib/cloud.svelte';
+  import { cloud, newKey, sync, load, reset, backupSession } from './lib/cloud.svelte';
 
   type Tab = 'hunt' | 'vault' | 'backup' | 'faq' | 'about';
   let tab = $state<Tab>('hunt');
@@ -39,33 +39,45 @@
     return () => clearInterval(again);
   });
 
-  const refresh = () => engine.list().then((e) => (entries = e));
+  // A response to an earlier request must not repopulate the list after locking or deletion.
+  let listRequest = 0;
+  async function refresh() {
+    const request = ++listRequest;
+    const result = await engine.list();
+    if (status === 'open' && request === listRequest) entries = result;
+  }
 
   // New finds go to VanityCloud by themselves when the user chose that and is signed in. Bursts
   // of hunt list finds are gathered into one upload (one Send window).
   let autoTimer = 0;
   let autoRuns = false;
+  function autoReady() {
+    return status === 'open' && !newKey.value && cloud.signedIn && cloud.loaded && prefs.autoBackup;
+  }
   function autoBackup() {
     // One is already waiting and takes these finds along. It is not put off: a hunt that finds
     // something every second would put it off for ever.
-    if (autoTimer || !cloud.signedIn || !prefs.autoBackup) return;
+    if (autoTimer || !autoReady()) return;
     autoTimer = window.setTimeout(async () => {
       autoTimer = 0;
       // The one before is still at the Send window: look again later.
-      if (autoRuns) return autoBackup();
-      // Switched off, or signed out, in the second and a half since: nothing is sent.
-      if (!cloud.signedIn || !prefs.autoBackup) return;
+      if (!autoReady()) return;
+      if (autoRuns || cloud.busy) return autoBackup();
+      const current = backupSession();
       autoRuns = true;
       try {
-        if (await engine.backupUploadNew()) await load();
-        cloud.autoErr = '';
+        const uploaded = await engine.backupUploadNew();
+        if (current !== backupSession()) return;
+        if (uploaded) await load();
+        if (current === backupSession()) cloud.autoErr = '';
       } catch (e) {
-        cloud.autoErr = `Not every key was backed up: ${e} Batches sent before this one are stored: the Vault shows which keys are in VanityCloud.`;
-        // A "Don't send" halfway through still stored the batches before it.
+        if (current !== backupSession()) return;
+        cloud.autoErr = `Could not confirm every backup. ${e} Earlier batches may already be stored.`;
         await sync().catch(() => {});
-        if (cloud.signedIn) await load().catch(() => {});
+        if (current === backupSession() && cloud.signedIn) await load().catch(() => {});
+      } finally {
+        autoRuns = false;
       }
-      autoRuns = false;
     }, 1500);
   }
   // The sidebar's word on the backup: how many keys on this PC have no copy in VanityCloud.
@@ -77,13 +89,20 @@
   const backupWord = $derived(
     !cloud.signedIn
       ? cloud.ended ? 'sign in' : 'off'
-      : !cloud.loaded ? '...' : notBackedUp ? `${notBackedUp.toLocaleString('en-US')} PC only` : entries.length ? 'all in' : 'empty',
+      : !cloud.loaded ? '...' : notBackedUp ? `${notBackedUp.toLocaleString('en-US')} PC only` : entries.length ? 'all in' : cloud.remote.length ? `${cloud.remote.length} online` : 'empty',
   );
-  const found = () => refresh().then(autoBackup);
+  const found = () => {
+    if (status === 'open') refresh().then(autoBackup);
+  };
   // Every lock signs the backup out, so finds made while the vault was locked were not uploaded.
   // Signing in again catches up, if the user chose automatic backup.
   $effect(() => {
-    if (cloud.signedIn && status === 'open') autoBackup();
+    // Wait for the listing and for the one-time recovery screen to close.
+    if (autoReady()) autoBackup();
+    else {
+      clearTimeout(autoTimer);
+      autoTimer = 0;
+    }
   });
 
   $effect(() => {
@@ -172,6 +191,12 @@
 
   // A hunt carries on when the vault locks, so the lock screen can say that one is running.
   let huntLive = $state(false);
+  let currentHunt = 0;
+  let completed = false;
+  function onStarting(id: number) {
+    currentHunt = id;
+    completed = huntDone = huntLive = false;
+  }
   let huntErr = $state('');
   // In the cold months a click on the card's name says what else it is good for.
   let feet = $state(false);
@@ -189,8 +214,9 @@
     let last = 0;
     let writeErrAt = 0;
     const offTick = engine.onTick((t) => {
+      if (t.hunt !== currentHunt) return;
       last = Date.now();
-      huntLive = true;
+      if (!completed) huntLive = true;
       // Said for ten seconds after the last failed write, and not after a later one worked.
       if (t.vaultError) ((writeErr = t.vaultError), (writeErrAt = last));
       else if (writeErr && last - writeErrAt > 10_000) writeErr = '';
@@ -207,11 +233,24 @@
       }
       else if (!h.saved) huntErr = h.error;
     };
-    const done = () => (over(), status !== 'open' && (huntDone = true));
-    const offHit = engine.onHit((h) => (done(), unsaved(h)));
+    const done = ({ hunt }: { hunt: number }) => {
+      if (hunt !== currentHunt) return;
+      completed = true;
+      over();
+      if (status !== 'open') huntDone = true;
+    };
+    const offHit = engine.onHit((h) => {
+      done(h);
+      unsaved(h);
+    });
+    // Errors concern real keys even if a newer hunt has since started.
     const offFind = engine.onFind(unsaved);
     const offEnd = engine.onEnd(done);
-    const offOver = engine.onOver(over);
+    const offOver = engine.onOver((id) => {
+      if (id !== currentHunt) return;
+      completed = true;
+      over();
+    });
     const timer = window.setInterval(() => huntLive && Date.now() - last > 2000 && over(), 1000);
     return () => (offTick(), offHit(), offFind(), offEnd(), offOver(), clearInterval(timer));
   });
@@ -271,7 +310,7 @@
     </nav>
 
     <main bind:this={mainEl}>
-      <div class="pane" class:show={tab === 'hunt'}><Hunt {about} onOpenVault={() => (tab = 'vault')} /></div>
+      <div class="pane" class:show={tab === 'hunt'}><Hunt {about} {entries} {onStarting} onOpenVault={() => (tab = 'vault')} /></div>
       {#if status === 'open'}
         {#if tab === 'vault'}<div class="pane show"><Vault {entries} onHunt={() => (tab = 'hunt')} onBackup={() => (tab = 'backup')} onChanged={refresh} onDeleted={deleted} /></div>{/if}
         {#if tab === 'backup'}<div class="pane show"><Backup {entries} onOpenVault={() => (tab = 'vault')} onAuto={autoBackup} /></div>{/if}

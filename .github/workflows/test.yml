@@ -43,6 +43,10 @@ jobs:
         working-directory: app
         run: npm run check
 
+      - name: Backup state transitions
+        working-directory: app
+        run: node --test test/cloud.test.mjs
+
       - name: Interface, build
         working-directory: app
         run: npm run build

@@ -58,7 +58,7 @@ const COMB: &[u8] = include_bytes!("../kernel/comb.bin");
 // These mirror the #defines in grind.cl.
 const K: usize = 32;
 // A ChaCha20 block makes two seeds.
-const _: () = assert!(K % 2 == 0);
+const _: () = assert!(K.is_multiple_of(2));
 const MAX_MATCHES: usize = 256;
 const MATCH_STRIDE: usize = 120;
 /// Where a match row holds the number of its seed in the batch (8 bytes, little-endian).
@@ -240,7 +240,7 @@ fn pick() -> Result<Device, String> {
         for id in platform.get_devices(CL_DEVICE_TYPE_GPU).unwrap_or_default() {
             let device = Device::new(id);
             let score = score(device.host_unified_memory().unwrap_or(false), device.global_mem_size().unwrap_or(0));
-            if best.as_ref().map_or(true, |(s, _)| score > *s) {
+            if best.as_ref().is_none_or(|(s, _)| score > *s) {
                 best = Some((score, device));
             }
         }
@@ -273,7 +273,7 @@ impl Gpu {
             .map_err(|log| format!("the graphics driver could not build the key program: {log}"))?;
         let grind = cl(Kernel::create(&program, "grind"))?;
 
-        let mut table: Vec<i32> = COMB.chunks_exact(4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        let mut table: Vec<i32> = COMB.as_chunks::<4>().0.iter().copied().map(i32::from_le_bytes).collect();
         let comb = cl(unsafe {
             Buffer::<i32>::create(&context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, table.len(), table.as_mut_ptr() as *mut c_void)
         })?;
@@ -536,8 +536,7 @@ impl Gpu {
                 .enqueue_nd_range(&self.queue))?;
             cl(self.queue.enqueue_read_buffer(&out_buf, CL_BLOCKING, 0, &mut out, &[]))?;
         }
-        for (seed, row) in seeds.chunks_exact(32).zip(out.chunks_exact(SELFTEST_ROW)) {
-            let seed: &[u8; 32] = seed.try_into().unwrap();
+        for (seed, row) in seeds.as_chunks::<32>().0.iter().zip(out.as_chunks::<SELFTEST_ROW>().0) {
             let public = SigningKey::from_bytes(seed).verifying_key().to_bytes();
             let address = bs58::encode(public).into_string();
             let len = row[96] as usize;
@@ -657,7 +656,7 @@ impl Gpu {
             // driver that makes its seeds any other way than from the operating system's key
             // can't get a key kept.
             let total = items as u64 * K as u64;
-            for row in rows.chunks_exact(MATCH_STRIDE) {
+            for row in rows.as_chunks::<MATCH_STRIDE>().0 {
                 let at = u64::from_le_bytes(row[MATCH_AT..MATCH_AT + 8].try_into().expect("8 bytes"));
                 if at >= total {
                     return Err(Trouble::Lied("the graphics card reported a seed from outside the batch".into()));
@@ -830,6 +829,7 @@ mod tests {
     #[test]
     fn a_cards_record_is_read_and_marked() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("tune-unit-{}.json", std::process::id()));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let old = format!(
             r#"[{{"card":"Card A","driver":"1.0","app":"{}","choice":"reg128","stock_rate":18000000.0,"alt_rate":21000000.0,
                 "build_secs":3.0,"hunted_during_build_secs":2.0,"rate_during_build":17000000.0,"items":32768,"at":1796900000,"problem":""}}]"#,

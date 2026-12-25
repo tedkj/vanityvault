@@ -1,14 +1,18 @@
+<script module lang="ts">
+  // Keep numbers increasing across remounts and changes to the system clock.
+  let lastHunt = 0;
+</script>
+
 <script lang="ts">
   import { untrack } from 'svelte';
-  import { engine, type About, type Hit } from '../lib/engine';
+  import { engine, type About, type Entry, type Hit } from '../lib/engine';
   import { big, wait, clock, cardModel, calm } from '../lib/format';
   import Addr from '../lib/Addr.svelte';
   import Chips from '../lib/Chips.svelte';
   import { luck, EARTH } from '../lib/eggs';
   import { ping, type PingSound } from '../lib/ping';
 
-  let { about, onOpenVault }: { about: About; onOpenVault: () => void } = $props();
-
+  let { about, entries, onOpenVault, onStarting }: { about: About; entries: Entry[]; onOpenVault: () => void; onStarting: (hunt: number) => void } = $props();
 
   const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
   const LEN = 44;
@@ -47,6 +51,8 @@
   let elapsedMs = $state(0);
   let peak = $state(0);
   let found = $state<Hit | null>(null);
+  // The result stays mounted when a user deletes the key on the Vault tab.
+  const inVault = $derived(!!found && entries.some((e) => e.address === found?.address));
   let noise = $state('');
   let copied = $state('');
   let onGpu = $state(false);
@@ -117,10 +123,15 @@
     }
     let live = true;
     const ask = () => {
-      keep(l);
       engine
         .estimate(s, e, c, l, speed * SOON_SECONDS)
-        .then((m) => live && (({ mean, words, listMean, soon } = m), (err = '')))
+        .then((m) => {
+          if (!live) return;
+          // Don't replace a working list with a file the core cannot use.
+          keep(l);
+          ({ mean, words, listMean, soon } = m);
+          err = '';
+        })
         .catch((x) => live && ((mean = words = listMean = soon = 0), (err = String(x))));
     };
     // A long list takes a moment to read through: not once per letter typed.
@@ -148,7 +159,11 @@
     if (!file) return;
     if (file.size > 200_000) return void (fileErr = 'That file is too big for a hunt list. The list you had is still here.');
     fileErr = '';
-    list = await file.text();
+    try {
+      list = await file.text();
+    } catch {
+      fileErr = 'Could not read that file. The list you had is still here.';
+    }
   }
 
   $effect(() => {
@@ -176,11 +191,14 @@
     const offFind = engine.onFind((h) => {
       if (h.hunt !== hunt) return;
       finds = [h, ...finds].slice(0, 3);
-      findCount = h.finds;
+      // CPU workers can report in either order. Keep the latest count and odds together.
+      if (h.finds >= findCount) {
+        findCount = h.finds;
+        listMean = h.listMean;
+      }
       // A find the vault could not take: said out loud, never counted as "in your vault".
       if (!h.saved && !h.waiting) lost += 1;
-      listMean = h.listMean;
-      since = Math.max(tried, h.tries);
+      since = Math.max(since, tried, h.tries);
       // Also when the find is safe but not in the file yet (a hunt under a locked vault whose
       // file was changed holds it until the unlock).
       if (h.error) ((saveErr = h.waiting ? `A find is not in the vault file yet. The app holds on to it and tries again. ${h.error}` : h.error), (badAt = Date.now()));
@@ -188,9 +206,8 @@
     });
     const offEnd = engine.onEnd(({ hunt: id, finds: n }) => {
       if (id !== hunt) return;
-      note = lost
-        ? `Every word on the hunt list was found at both ends: ${n} finds, of which ${lost} could not be saved.`
-        : `Every word on the hunt list was found at both ends. ${n} finds are in your vault.`;
+      note = `Every word on the hunt list was found at both ends. ${n} ${n === 1 ? 'address' : 'addresses'} found.`;
+      if (lost) note += ` ${lost} could not be saved.`;
       phase = 'idle';
       hush();
     });
@@ -228,8 +245,13 @@
   // Once per PC: the first hunt to try more keys than there are people.
   let earth = $state(false);
   $effect(() => {
-    if (phase !== 'running' || tried < EARTH || localStorage.getItem('vv.earth')) return;
-    localStorage.setItem('vv.earth', '1');
+    if (phase !== 'running' || tried < EARTH) return;
+    try {
+      if (localStorage.getItem('vv.earth')) return;
+      localStorage.setItem('vv.earth', '1');
+    } catch {
+      return;
+    }
     earth = true;
     setTimeout(() => (earth = false), 30_000);
   });
@@ -239,9 +261,12 @@
   const max = $derived(peak >= 1e6 ? `${(peak / 1e6).toFixed(peak >= 1e7 ? 1 : 2)} M/s` : `${Math.round(peak / 1e3)} K/s`);
 
   async function go() {
-    if ((!start && !end && !words) || err) return;
+    if (phase !== 'idle' || (!start && !end && !words) || err) return;
     // Cleared before the hunt starts: its first find can be here before `start` returns.
-    hunt = Date.now();
+    const id = Math.max(Date.now(), lastHunt + 1);
+    lastHunt = hunt = id;
+    earth = false;
+    copied = '';
     finds = [];
     findCount = lost = tried = since = rate = elapsedMs = peak = 0;
     note = saveErr = fileErr = '';
@@ -251,27 +276,36 @@
     lastPing = 0;
     onGpu = about.card.state === 'ready';
     phase = 'running';
+    onStarting(id);
     try {
-      const begun = engine.start(hunt, start, end, anyCase, list);
+      const submitted = list;
+      const begun = engine.start(id, start, end, anyCase, submitted);
       starting = begun;
       const m = await begun;
+      if (id !== hunt) return;
+      keep(submitted);
       ({ mean, words } = m);
       if (!findCount) listMean = m.listMean;
     } catch (e) {
+      if (id !== hunt) return;
       phase = 'idle';
       saveErr = String(e);
+    } finally {
+      if (id === hunt) starting = null;
     }
   }
   async function stop() {
     hush();
+    const id = hunt;
     // Stopping before the start has gone through would stop nothing, and then it would start.
-    await starting?.catch(() => {});
+    if (starting) await starting.catch(() => {});
+    if (id !== hunt || phase !== 'running') return;
     await engine.stop();
     // It may have been found in the meantime: then that is on screen now.
-    if (phase === 'running') phase = 'idle';
+    if (id === hunt && phase === 'running') phase = 'idle';
   }
   async function copy() {
-    if (!found) return;
+    if (!found || !inVault) return;
     copied = await navigator.clipboard.writeText(found.address).then(() => 'Copied', () => 'Could not copy, try again');
     setTimeout(() => (copied = ''), 1600);
   }
@@ -427,8 +461,10 @@
     <div class="hitcard">
       <div class="addr mono sel"><Addr address={found.address} prefixLen={found.prefixLen} suffixLen={found.suffixLen} /></div>
       <div class="meta mono">
-        {#if found.saved}
+        {#if found.saved && inVault}
           <span class="g">&#10003; checked a second time, then locked in your vault</span>
+        {:else if found.saved}
+          <span class="bad">This key is missing from the current vault list. Check the Vault before using the address.</span>
         {:else if found.waiting}
           <span class="bad">Not in the vault file yet. The app holds on to it and tries again, so leave it running. {found.error}</span>
         {:else}
@@ -438,15 +474,16 @@
       </div>
     </div>
     {#if luck(found.tries, mean)}<p class="luck">{luck(found.tries, mean)}</p>{/if}
-    {#if found.finds}<p class="fine">Plus {found.finds} hunt list {found.finds === 1 ? 'find' : 'finds'}, {lost ? `of which ${lost} could not be saved` : 'also in your vault'}.</p>{/if}
+    {@const total = Math.max(found.finds, findCount)}
+    {#if total}<p class="fine">Plus {total} hunt list {total === 1 ? 'find' : 'finds'}{lost ? `, of which ${lost} could not be saved` : ''}.</p>{/if}
     {#if saveErr}<p class="hint err" role="alert">{saveErr}</p>{/if}
 
     <div class="row">
-      <button class="btn pri" onclick={copy}>{copied || 'Copy address'}</button>
+      <button class="btn pri" disabled={!inVault} onclick={copy}>{copied || 'Copy address'}</button>
       <button class="btn" onclick={() => (phase = 'idle')}>Hunt again</button>
       <button class="btn" onclick={onOpenVault}>Open vault</button>
     </div>
-    <p class="fine">To use it in a wallet, open the vault and show the secret key or save the key file.</p>
+    {#if inVault}<p class="fine">To use it in a wallet, open the vault and show the secret key or save the key file.</p>{/if}
   {/if}
 </div>
 

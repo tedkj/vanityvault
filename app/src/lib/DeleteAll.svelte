@@ -15,8 +15,9 @@
   let typed = $state('');
   let busy = $state('');
   let err = $state('');
+  let accountDeleted = $state(false);
 
-  engine.backupStatus().then((s) => (cloud = s));
+  engine.backupStatus().then((s) => (cloud = s)).catch((e) => (err = String(e)));
 
   const keys = (n: number) => `${n} ${n === 1 ? 'key' : 'keys'}`;
   const ready = $derived(!!cloud && !!vaultPw && (!cloud.signedIn || !!cloudPw) && typed.trim() === 'DELETE' && !busy);
@@ -30,6 +31,7 @@
       if (cloud.signedIn) {
         busy = 'Deleting your VanityCloud account';
         await engine.backupDeleteAccount(cloudPw);
+        accountDeleted = true;
       }
       busy = 'Deleting the vault on this PC';
       await engine.vaultDestroy(vaultPw);
@@ -40,9 +42,10 @@
       }
       onDone();
     } catch (e) {
-      err = String(e);
+      vaultPw = cloudPw = typed = '';
+      err = accountDeleted ? `Your VanityCloud account was deleted. The local vault could not be deleted. ${e}` : String(e);
       // The account may be gone already while the vault is still here: ask for what is left.
-      cloud = await engine.backupStatus().catch(() => cloud);
+      cloud = await engine.backupStatus().catch(() => accountDeleted ? null : cloud);
       await sync().catch(() => {});
       busy = '';
     }
@@ -62,22 +65,22 @@
       {#if cloud?.signedIn}<li>Your VanityCloud account <b>{cloud.username}</b> and every locked box in it</li>{/if}
       <li>Your hunt list and settings on this PC</li>
     </ul>
-    {#if cloud && !cloud.signedIn}
+    {#if cloud && !cloud.signedIn && !accountDeleted}
       <p class="note">Have a VanityCloud account? Sign in under Backup first to delete it too. Otherwise it stays online.</p>
     {/if}
     <div class="box">Keys you haven't copied somewhere else are gone for good. This can't be undone.</div>
 
     <span class="kt vault fld">Vault password</span>
-    <input class="in" type="password" bind:value={vaultPw} placeholder="Vault password" use:focus />
+    <input class="in" type="password" bind:value={vaultPw} disabled={!!busy} placeholder="Vault password" use:focus />
     {#if cloud?.signedIn}
       <span class="kt cloud fld">VanityCloud password</span>
-      <input class="in" type="password" bind:value={cloudPw} placeholder="VanityCloud password" />
+      <input class="in" type="password" bind:value={cloudPw} disabled={!!busy} placeholder="VanityCloud password" />
     {/if}
-    <input class="in" bind:value={typed} placeholder="Type DELETE to confirm" spellcheck="false" autocomplete="off" />
+    <input class="in" bind:value={typed} disabled={!!busy} placeholder="Type DELETE to confirm" spellcheck="false" autocomplete="off" />
 
     {#if err}<div class="hint bad" role="alert">{err}</div>{/if}
     <div class="row end">
-      <button class="btn" disabled={!!busy} onclick={onClose}>Keep everything</button>
+      <button class="btn" disabled={!!busy} onclick={onClose}>{accountDeleted ? 'Keep the local vault' : 'Keep everything'}</button>
       <button class="btn danger" disabled={!ready} onclick={wipe}>
         {#if busy}{busy}<span class="dots"></span>{:else}Delete everything{/if}
       </button>
