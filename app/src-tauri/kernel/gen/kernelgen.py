@@ -282,10 +282,15 @@ __constant uchar B58_ALPHA[58] = "{ref.B58_ALPHABET}";
 # Public address formatting
 # ---------------------------------------------------------------------------
 
-def gen_b58enc():
+def gen_b58enc(maximum=False):
     """Convert a 32-byte public key to Base58 in groups of five digits."""
     radix = 58**5
-    out = ["static int b58enc(const uchar pub[32], uchar addr[44]) {"]
+    if maximum:
+        out = ["static int format_match(const uchar pub[32], uchar addr[44],",
+               "                        __global const uchar *PATS, uint npat, uint ci,",
+               "                        __global const uint *LIST, uint npre, uint nsuf) {"]
+    else:
+        out = ["static int b58enc(const uchar pub[32], uchar addr[44]) {"]
     # Eight big-endian words, numbered from the least significant word.
     for j in range(8):
         k = 28 - 4*j
@@ -311,6 +316,29 @@ def gen_b58enc():
             assert bound < 58**4
             out.append("  uint d8 = (uint)s8;")
 
+    if maximum:
+        # A nonzero leading byte guarantees exactly 43 or 44 Base58 digits.
+        # d8 then contains three or four digits. Skip only impossible matches.
+        assert 58**42 < 256**31 and 256**32 <= 58**44
+        out.append(r"""  if (pub[0] != 0 && npat <= 1u) {
+    uint front = d8 >= 195112u ? d8 / 58u : d8;
+    uchar first = B58_ALPHA[front / 3364u], last = B58_ALPHA[d0 % 58u];
+    int possible = npat && (!PATS[0] || norm_c(first, ci) == PATS[2]) &&
+        (!PATS[1] || norm_c(last, ci) == PATS[1 + MAX_PAT + PATS[1]]);
+    /* Use the list's own case mapping. A bitmap hit only requests a full check. */
+    uint starts = 0, ends = 0;
+    if (npre) {
+      uint c = LIST[first] | (LIST[B58_ALPHA[(front / 58u) % 58u]] << 6)
+                           | (LIST[B58_ALPHA[front % 58u]] << 12);
+      starts = (LIST[LIST_BITS + (c >> 5)] >> (c & 31u)) & 1u;
+    }
+    if (nsuf) {
+      uint c = LIST[last] | (LIST[B58_ALPHA[(d0 / 58u) % 58u]] << 6)
+                          | (LIST[B58_ALPHA[(d0 / 3364u) % 58u]] << 12);
+      ends = (LIST[LIST_BITS + 8192u + (c >> 5)] >> (c & 31u)) & 1u;
+    }
+    if (!possible && !starts && !ends) return 0;
+  }""")
     out.append("  uchar text[44];")
     for j in range(44):
         out.append(f"  text[{43-j}] = B58_ALPHA[(d{j//5} / {58**(j%5)}u) % 58u];")
@@ -691,7 +719,19 @@ static void make_seeds(const uint key[8], ulong first, uchar seeds[K][32]) {
 
 /* ------------------------------ entry points */
 
-__kernel void grind(__global const uchar *key32,
+"""
+
+
+def gen_grind(maximum):
+    """Two entry points share the same operations except for public text formatting."""
+    if maximum:
+        name = "grind_maximum"
+        encode = ("int len = format_match(pubs[j], addr, PATS, npat, ci, LIST, npre, nsuf);\n"
+                  "      if (!len) continue;")
+    else:
+        name = "grind"
+        encode = "int len = b58enc(pubs[j], addr);"
+    return "__kernel void " + name + r"""(__global const uchar *key32,
                     ulong counter_base,
                     uint iters,
                     __global volatile uint *mcount,
@@ -711,7 +751,7 @@ __kernel void grind(__global const uchar *key32,
     pubkeys_batch(seeds, pubs, COMB);
     for (int j = 0; j < K; j++) {
       uchar addr[44];
-      int len = b58enc(pubs[j], addr);
+      """ + encode + r"""
       if (matches_any(addr, len, PATS, npat, ci) || list_any(addr, len, LIST, npre, nsuf)) {
         uint idx = atomic_inc(mcount);
         if (idx < MAX_MATCHES) {
@@ -730,7 +770,10 @@ __kernel void grind(__global const uchar *key32,
   }
 }
 
-/* The seeds a batch would use, written out so the host can check them: work-item g writes
+"""
+
+
+KERNEL_BODY += gen_grind(False) + gen_b58enc(maximum=True) + "\n\n" + gen_grind(True) + r"""/* The seeds a batch would use, written out so the host can check them: work-item g writes
    seeds g*K .. g*K+K-1, 32 bytes each. */
 __kernel void seedtest(__global const uchar *key32, __global uchar *out) {
   size_t gid = get_global_id(0);

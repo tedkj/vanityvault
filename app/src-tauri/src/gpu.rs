@@ -73,8 +73,11 @@ const SELFTEST_ROW: usize = 141;
 const ITEMS_START: usize = 1 << 13;
 const ITEMS_MIN: usize = 1 << 10;
 const ITEMS_MAX: usize = 1 << 21;
+// 24,772,608 candidates at 32 per work item, aligned for every supported group size.
+const MAXIMUM_ITEMS: usize = 24_772_608 / K;
+const _: () = assert!(MAXIMUM_ITEMS * K == 24_772_608 && MAXIMUM_ITEMS % 128 == 0);
 
-/// How long the GPU should work between opportunities to handle a find or stop.
+/// Selects both the batch controller and the public address formatter.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Profile {
@@ -84,14 +87,23 @@ pub enum Profile {
 }
 
 impl Profile {
-    /// Scale by the measured rate. Keep the size steady within the target
-    /// range so ordinary timing noise doesn't interrupt tuning.
+    /// Start small and double at most. On fast cards Maximum converges on
+    /// the measured full batch even when a smaller batch already takes 145 ms.
     fn next_items(self, items: usize, local: usize, elapsed: Duration) -> usize {
-        let (low, target, high) = match self {
-            Self::Desktop => (40_000, 52_000, 60_000),
-            Self::Maximum => (130_000, 145_000, 160_000),
-        };
         let micros = elapsed.as_micros().max(1);
+        let (low, target, high, limit) = match self {
+            Self::Desktop => (40_000, 52_000, 60_000, ITEMS_MAX),
+            Self::Maximum => {
+                // Don't turn a batch into seconds of uninterruptible work on a
+                // slower card. Allow extra headroom once at full size to avoid
+                // bouncing between the two sizes as desktop load fluctuates.
+                let budget_us = if items == MAXIMUM_ITEMS { 250_000 } else { 200_000 };
+                if micros * MAXIMUM_ITEMS as u128 <= budget_us * items as u128 {
+                    return MAXIMUM_ITEMS.min(2 * items);
+                }
+                (130_000, 145_000, 160_000, MAXIMUM_ITEMS)
+            }
+        };
         if (low..=high).contains(&micros) {
             return items;
         }
@@ -99,7 +111,7 @@ impl Profile {
         // card. The local size is a power of two and divides both limits.
         let wanted = (items as u128 * target / micros).min((2 * items) as u128) as usize;
         let aligned = ((wanted + local / 2) / local) * local;
-        aligned.clamp(ITEMS_MIN.max(local), ITEMS_MAX)
+        aligned.clamp(ITEMS_MIN.max(local), limit)
     }
 }
 
@@ -178,6 +190,23 @@ impl Lap {
     }
 }
 
+/// Both entry points are compiled together, so switching never rebuilds the program.
+struct Grind {
+    desktop: Kernel,
+    maximum: Kernel,
+    maximum_local: usize,
+}
+
+impl Grind {
+    fn new(program: &Program, context: &Context) -> Result<Self, String> {
+        let desktop = cl(Kernel::create(program, "grind"))?;
+        let maximum = cl(Kernel::create(program, "grind_maximum"))?;
+        let width = maximum.get_work_group_size(context.devices()[0]).unwrap_or(1).clamp(1, 128);
+        // A smaller power of two still divides every batch the controller chooses.
+        Ok(Self { desktop, maximum, maximum_local: 1 << width.ilog2() })
+    }
+}
+
 /// Where the engine is in finding the faster build.
 enum Tune {
     Off,
@@ -186,7 +215,7 @@ enum Tune {
     /// A card with one build only: its speed is measured once, for the record.
     Clocking { lap: Lap },
     /// Both builds take turns on real batches.
-    Timing { alt: Kernel, program: Program, build_secs: f64, hunted: f64, during: f64, stock: Lap, other: Lap, turn: u32 },
+    Timing { alt: Grind, program: Program, build_secs: f64, hunted: f64, during: f64, stock: Lap, other: Lap, turn: u32 },
 }
 
 pub type Seed = Zeroizing<[u8; 32]>;
@@ -213,7 +242,7 @@ pub struct Gpu {
     /// Batches in a row that ran at a settled batch size, and the seconds hunted so far.
     steady: u32,
     warm: f64,
-    grind: Kernel,
+    grind: Grind,
     base: Buffer<u8>,
     count: Buffer<u32>,
     found: Buffer<u8>,
@@ -300,7 +329,7 @@ impl Gpu {
         let queue = cl(unsafe { CommandQueue::create(&context, device.id(), 0) })?;
         let program = Program::create_and_build_from_source(&context, SOURCE, OPTS)
             .map_err(|log| format!("the graphics driver could not build the key program: {log}"))?;
-        let grind = cl(Kernel::create(&program, "grind"))?;
+        let grind = Grind::new(&program, &context)?;
 
         let mut table: Vec<i32> = COMB.as_chunks::<4>().0.iter().copied().map(i32::from_le_bytes).collect();
         let comb = cl(unsafe {
@@ -314,7 +343,7 @@ impl Gpu {
         let list = cl(unsafe { Buffer::<u32>::create(&context, CL_MEM_READ_WRITE, PACKED_LEN, ptr::null_mut()) })?;
 
         // Work groups of 128 suit the kernel; older drivers need the batch to be a multiple of it.
-        let local = grind.get_work_group_size(device.id()).unwrap_or(1).clamp(1, 128);
+        let local = grind.desktop.get_work_group_size(device.id()).unwrap_or(1).clamp(1, 128);
         let local = if local.is_power_of_two() { local } else { local.next_power_of_two() / 2 };
 
         let gpu = Self {
@@ -457,10 +486,10 @@ impl Gpu {
     }
 
     /// A build's hunting kernel, after the same two startup checks the first build passed.
-    fn proven(&self, program: &Program) -> Result<Kernel, String> {
+    fn proven(&self, program: &Program) -> Result<Grind, String> {
         self.seedtest(program)?;
         self.selftest(program)?;
-        cl(Kernel::create(program, "grind"))
+        Grind::new(program, &self.context)
     }
 
     /// Moves on from building to timing when the driver is done with the second version, the card
@@ -669,9 +698,13 @@ impl Gpu {
         unsafe {
             cl(self.queue.enqueue_write_buffer(&mut self.base, CL_BLOCKING, 0, &base[..], &[]))?;
             cl(self.queue.enqueue_write_buffer(&mut self.count, CL_BLOCKING, 0, &count, &[]))?;
-            let kernel = match &self.tune {
+            let build = match &self.tune {
                 Tune::Timing { alt, .. } if alt_turn => alt,
                 _ => &self.grind,
+            };
+            let (kernel, local) = match self.profile {
+                Profile::Desktop => (&build.desktop, self.local),
+                Profile::Maximum => (&build.maximum, self.local.min(build.maximum_local)),
             };
             cl(ExecuteKernel::new(kernel)
                 .set_arg(&self.base)
@@ -687,7 +720,7 @@ impl Gpu {
                 .set_arg(&self.starts)
                 .set_arg(&self.ends)
                 .set_global_work_size(items)
-                .set_local_work_size(self.local)
+                .set_local_work_size(local)
                 .enqueue_nd_range(&self.queue))?;
             cl(self.queue.enqueue_read_buffer(&self.count, CL_BLOCKING, 0, &mut count, &[]))?;
             // The batch is done: its key does not stay on the card.
@@ -889,7 +922,11 @@ mod tests {
                         assert_eq!(n % local, 0);
                         assert!((ITEMS_MIN..=ITEMS_MAX).contains(&n));
                     }
-                    assert!((low..=high).contains(&elapsed(n).as_millis()), "{profile:?} {rate} {n}");
+                    if profile == Profile::Maximum && rate >= 150_000_000. {
+                        assert_eq!(n * K, 24_772_608);
+                    } else {
+                        assert!((low..=high).contains(&elapsed(n).as_millis()), "{profile:?} {rate} {n}");
+                    }
                     assert_eq!(profile.next_items(n, local, elapsed(n)), n);
                 }
             }
@@ -900,15 +937,21 @@ mod tests {
     fn profile_limits_handle_stalls_and_do_not_bounce_between_two_sizes() {
         for profile in [Profile::Desktop, Profile::Maximum] {
             assert_eq!(profile.next_items(ITEMS_START, 128, Duration::ZERO), 2 * ITEMS_START);
-            assert_eq!(profile.next_items(ITEMS_MAX, 128, Duration::ZERO), ITEMS_MAX);
+            let cap = if profile == Profile::Maximum { MAXIMUM_ITEMS } else { ITEMS_MAX };
+            assert_eq!(profile.next_items(ITEMS_MAX, 128, Duration::ZERO), cap);
             assert_eq!(profile.next_items(ITEMS_START, 128, Duration::from_secs(30)), ITEMS_MIN);
             assert_eq!(profile.next_items(ITEMS_MIN, 128, Duration::from_secs(1)), ITEMS_MIN);
         }
-        // Doubling this 110 ms batch would overshoot 160 ms and make tuning oscillate.
+        // Settle at the full size, even if the previous controller would hold at 145 ms.
         let initial = 1 << 19;
         let n = Profile::Maximum.next_items(initial, 128, Duration::from_millis(110));
-        assert!(n > initial && n < 2 * initial);
+        assert_eq!(n, MAXIMUM_ITEMS);
+        assert_eq!(Profile::Maximum.next_items(680_064, 128, Duration::from_millis(145)), n);
         assert_eq!(Profile::Maximum.next_items(n, 128, Duration::from_millis(145)), n);
+        assert_eq!(Profile::Maximum.next_items(n, 128, Duration::from_millis(230)), n);
+        let smaller = Profile::Maximum.next_items(n, 128, Duration::from_millis(270));
+        assert!(smaller < n && smaller.is_multiple_of(128));
+        assert_eq!(Profile::Maximum.next_items(smaller, 128, Duration::from_millis(90)), n);
         assert_eq!(Profile::Desktop.next_items(initial, 128, Duration::from_millis(55)), initial);
         assert!(Profile::Desktop.next_items(n, 128, Duration::from_millis(145)) < n / 2);
     }
@@ -949,12 +992,8 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// Random keypairs almost never exercise long runs of leading zero bytes. Feed
-    /// arbitrary public bytes straight to the shipped encoder, including every
-    /// change in Base58 digit count and the carry into each five-digit group.
-    #[test]
-    #[ignore]
-    fn card_base58_handles_padding_and_carries() {
+    /// Long zero prefixes, Base58 length changes and carries into each five-digit group.
+    fn base58_cases() -> Vec<[u8; 32]> {
         let mut cases = vec![[0u8; 32], [255; 32]];
         for zeros in 0..32 {
             for first in [1, 128, 255] {
@@ -975,6 +1014,13 @@ mod tests {
             }
         }
 
+        cases
+    }
+
+    #[test]
+    #[ignore]
+    fn card_base58_handles_padding_and_carries() {
+        let mut cases = base58_cases();
         // Build just the encoder and its alphabet so the test can run on its own.
         let alpha = SOURCE.lines().find(|l| l.starts_with("__constant uchar B58_ALPHA")).unwrap();
         let body = &SOURCE[SOURCE.find("static int b58enc(").unwrap()..];
@@ -1009,6 +1055,102 @@ mod tests {
             let address = bs58::encode(bytes).into_string();
             assert_eq!(row[0] as usize, address.len(), "Base58 length in case {i}");
             assert_eq!(&row[1..1 + address.len()], address.as_bytes(), "Base58 digits in case {i}");
+        }
+    }
+
+    /// Compare the Maximum precheck and full GPU comparisons to the CPU on
+    /// public bytes. A returned zero is a rejection, not an empty address.
+    #[test]
+    #[ignore]
+    fn card_maximum_preserves_main_and_list_matches() {
+        let mut gpu = Gpu::open().unwrap();
+        let mut cases = base58_cases();
+        // Most length-boundary cases start with zero and use the fallback.
+        // Exercise the fast path with varied leading and trailing triples.
+        for first in 1..=255u8 {
+            for step in [0u8, 1, 17, 129] {
+                cases.push(std::array::from_fn(|i| first.wrapping_add(step.wrapping_mul(i as u8))));
+            }
+        }
+        let addresses: Vec<_> = cases.iter().map(|key| bs58::encode(key).into_string()).collect();
+        let alphabet = SOURCE.lines().find(|l| l.starts_with("__constant uchar B58_ALPHA")).unwrap();
+        let compare = &SOURCE[SOURCE.find("static uchar norm_c(").unwrap()..];
+        let compare = compare.split_once("/* ------------------------------ seeds").unwrap().0;
+        let encode = &SOURCE[SOURCE.find("static int format_match(").unwrap()..];
+        let encode = encode.split_once("__kernel void grind_maximum(").unwrap().0;
+        let probe = r#"
+            __kernel void probe(__global const uchar *src, __global uchar *out,
+                                __global const uchar *pats, uint npat, uint ci,
+                                __global const uint *list, uint starts, uint ends) {
+                int i = get_global_id(0);
+                uchar pub[32], addr[44];
+                for (int j = 0; j < 32; j++) pub[j] = src[32*i+j];
+                int n = format_match(pub, addr, pats, npat, ci, list, starts, ends);
+                out[i] = !n ? 0 : (matches_any(addr, n, pats, npat, ci) ||
+                                   list_any(addr, n, list, starts, ends)) ? 2 : 1;
+            }
+        "#;
+        let source = format!("{alphabet}\n#define MAX_PAT {MAX_PAT}\n#define PAT_STRIDE {PAT_STRIDE}\n{compare}{encode}{probe}");
+        let program = Program::create_and_build_from_source(&gpu.context, &source, OPTS).unwrap();
+        let kernel = Kernel::create(&program, "probe").unwrap();
+        let mut results = vec![0u8; cases.len()];
+        // Each work item reads one 32-byte public input and writes one status byte.
+        let input = unsafe {
+            Buffer::<u8>::create(&gpu.context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                cases.len() * 32, cases.as_mut_ptr().cast()).unwrap()
+        };
+        let output = unsafe { Buffer::<u8>::create(&gpu.context, CL_MEM_READ_WRITE, cases.len(), ptr::null_mut()) }.unwrap();
+        let example = &addresses[1]; // All 0xff, with a 44-character address.
+        let suffix = &example[example.len() - 5..];
+        let wrong = format!("{}111", &example[..1]);
+        for any_case in [false, true] {
+            let spelling = |s: &str| if any_case { s.to_ascii_lowercase() } else { s.to_owned() };
+            let mut text = String::new();
+            for (i, a) in addresses.iter().enumerate().skip(2).step_by(7) {
+                let word = if i % 2 == 0 { &a[..6] } else { &a[a.len()-6..] };
+                text.push_str(&spelling(word));
+                text.push(' ');
+            }
+            let mut words = Words::parse(&text, any_case).unwrap();
+            let mut packed = words.pack();
+            for (start, end, with_list) in [
+                ("", suffix, false), (&example[..4], "", false), (&example[..4], suffix, false),
+                (wrong.as_str(), suffix, false), ("1", "", true), ("", "", true),
+                (&example[..4], suffix, true), ("zzzzz", "zzzzz", true),
+            ] {
+                let pat = (!start.is_empty() || !end.is_empty()).then(||
+                    Pattern::parse(&spelling(start), &spelling(end), any_case).unwrap());
+                gpu.set_pattern(pat.as_ref()).unwrap();
+                gpu.set_list(with_list.then_some(&packed)).unwrap();
+                unsafe {
+                    ExecuteKernel::new(&kernel).set_arg(&input).set_arg(&output)
+                        .set_arg(&gpu.pats).set_arg(&gpu.npat).set_arg(&gpu.any_case)
+                        .set_arg(&gpu.list).set_arg(&gpu.starts).set_arg(&gpu.ends)
+                        .set_global_work_size(cases.len()).enqueue_nd_range(&gpu.queue).unwrap();
+                    gpu.queue.enqueue_read_buffer(&output, CL_BLOCKING, 0, &mut results, &[]).unwrap();
+                }
+                assert!(results.contains(&0));
+                if start == wrong {
+                    // Both outside characters pass. Full comparison must still reject it.
+                    assert_eq!(results[1], 1);
+                } else {
+                    assert!(results.contains(&2));
+                }
+                if pat.is_none() {
+                    assert_eq!(results[2], 1, "a stale bitmap bit cannot count as a match");
+                }
+                for (i, a) in addresses.iter().enumerate() {
+                    let expected = pat.as_ref().is_some_and(|p| p.matches(a.as_bytes())) ||
+                        (with_list && packed.hit(a.as_bytes()));
+                    assert_eq!(results[i] == 2, expected, "case {i}, {start}/{end}, any case {any_case}");
+                }
+                if with_list {
+                    // Leave stale bits as a live hunt does. They must not count as a match.
+                    if let Some(taken) = words.take(addresses[2].as_bytes()) {
+                        words.strike(&taken, &mut packed);
+                    }
+                }
+            }
         }
     }
 
