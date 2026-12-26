@@ -356,6 +356,20 @@ await check('a shared card speed is stored, and anything odd is refused', async 
   assert.deepEqual(rows[0], { card: good.card, driver: '591.86', choice: 'reg128', stock_rate: 18170000, alt_rate: 21470000, best_rate: 21500000 });
 });
 
+await check('fresh versioned benchmarks stay separate from older hunt speeds', async () => {
+  const good = { card: 'Test Card', driver: '123.45', app: '0.4.2', choice: 'stock', benchmark_version: 1, benchmark_rate: 157023456 };
+  assert.equal((await call('speed', good)).status, 200);
+  for (const bad of [{ benchmark_rate: 0 }, { benchmark_rate: 10000.5 }, { benchmark_version: 2 },
+    { benchmark_version: undefined }, { benchmark_rate: undefined }, { best_rate: 123456 }, { stock_rate: 123456 }, { choice: 'auto' }]) {
+    assert.equal((await call('speed', { ...good, ...bad })).status, 400);
+  }
+  const query = 'SELECT card, driver, app, choice, benchmark_version, benchmark_rate, (SELECT COUNT(*) FROM speeds) AS legacy FROM speed_benchmarks';
+  const out = execSync(`npx wrangler d1 execute DB --local --persist-to ${STATE} --json --command "${query}"`, {
+    stdio: 'pipe', env: { ...process.env, CI: '1' },
+  });
+  assert.deepEqual(JSON.parse(out.toString())[0].results, [{ ...good, legacy: 2 }]);
+});
+
 await check('one sender address gets 30 sign-in calls a minute', async () => {
   const seen = [];
   for (let i = 0; i < 34; i++) seen.push((await call('prelogin', { username: 'someone' })).status);

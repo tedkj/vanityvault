@@ -34,6 +34,7 @@ impl<T> Held<T> for Mutex<T> {
 fn close_anyway(app: tauri::AppHandle, why: String) {
     if why == "key" {
         let engine = app.state::<engine::Engine>();
+        engine.cancel_benchmark();
         engine.stop();
         engine.settle(std::time::Duration::from_secs(3));
         if let Err(e) = app.state::<engine::SharedVault>().held().flush() {
@@ -118,6 +119,9 @@ fn main() {
             let wire = backup::Asking::new(backup::Http::from_env(), ask, app.handle().clone());
             app.manage::<backup::SharedBackup>(Mutex::new(backup::Backup::new(Box::new(wire))));
             let engine = engine::Engine::default();
+            if let Some(main) = app.get_webview_window("main") {
+                engine.set_focus(main.is_focused().unwrap_or(false));
+            }
             engine.warm_up(app.handle().clone());
             engine.watch_idle(app.handle().clone());
             app.manage(engine);
@@ -139,6 +143,7 @@ fn main() {
                     return;
                 }
                 let engine = app.state::<engine::Engine>();
+                engine.cancel_benchmark();
                 engine.stop();
                 // A thread may be in its last batch with a find in it: give it a moment.
                 engine.settle(std::time::Duration::from_secs(3));
@@ -156,6 +161,8 @@ fn main() {
             engine::engine_details,
             engine::engine_set_profile,
             engine::engine_retune,
+            engine::engine_benchmark,
+            engine::engine_cancel_benchmark,
             engine::engine_share,
             engine::engine_touch,
             engine::hunt_estimate,
@@ -201,6 +208,7 @@ fn main() {
             // still waiting for the vault's next save.
             if let tauri::RunEvent::Exit = event {
                 let engine = app.state::<engine::Engine>();
+                engine.cancel_benchmark();
                 engine.stop();
                 // A thread may be in its last batch with a find in it: give it a moment.
                 engine.settle(std::time::Duration::from_secs(3));

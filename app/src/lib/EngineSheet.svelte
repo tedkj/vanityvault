@@ -3,10 +3,14 @@
   // timed again, and the one question about sharing the card's speed. Sharing goes through the
   // Send window like every other request, so the exact message is shown before anything leaves.
   import { trap } from './focus';
-  import { engine, type EngineDetails } from './engine';
+  import { engine, type Card, type EngineDetails } from './engine';
+  import Benchmark from './Benchmark.svelte';
   import type { GpuProfile } from './prefs';
 
-  let { gpuProfile, onClose, onChanged }: { gpuProfile: GpuProfile; onClose: () => void; onChanged: () => void } = $props();
+  let { gpuProfile, card, huntLive, onClose, onChanged }: {
+    gpuProfile: GpuProfile; card: Card; huntLive: boolean; onClose: () => void; onChanged: () => void;
+  } = $props();
+  let benchmark = $state(false);
 
   let d = $state<EngineDetails | null>(null);
   let busy = $state(false);
@@ -17,12 +21,20 @@
   let below = $state(false);
   const fold = () => (below = !!sheet && sheet.scrollHeight - sheet.scrollTop - sheet.clientHeight > 12);
   $effect(() => {
-    void [d, again, err];
+    void [d, again, err, benchmark, huntLive];
     requestAnimationFrame(fold);
   });
 
-  const load = () => engine.engineDetails().then((x) => (d = x));
-  load();
+  let request = 0;
+  async function load() {
+    const id = ++request;
+    const value = await engine.engineDetails();
+    if (id === request) d = value;
+  }
+  $effect(() => {
+    void [card.state, card.note, card.tuning, card.measuring];
+    void load();
+  });
 
   const m = (rate: number) => `${(rate / 1e6).toFixed(rate < 1e8 ? 1 : 0)} million keys a second`;
   const day = (at: number) => new Date(at * 1000).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
@@ -30,17 +42,14 @@
 
   const t = $derived(d?.tuned ?? null);
   const gain = $derived(t && t.stock_rate > 0 && t.alt_rate > 0 ? Math.round((t.alt_rate / t.stock_rate - 1) * 100) : 0);
-  const canShare = $derived(!!t && t.stock_rate > 0);
-
-  async function share(yes: boolean) {
+  async function decline() {
     busy = true;
     err = '';
     try {
-      await engine.engineShare(yes);
+      await engine.engineShare(false);
       await load();
       onChanged();
     } catch (e) {
-      // "Don't send" in the Send window lands here: nothing went out and the question stays open.
       err = String(e);
     }
     busy = false;
@@ -52,11 +61,19 @@
     await load();
   }
 
-  const onKey = (e: KeyboardEvent) => e.key === 'Escape' && !busy && onClose();
+  function returnToEngine() {
+    benchmark = false;
+    void load();
+    onChanged();
+  }
+  const onKey = (e: KeyboardEvent) => e.key === 'Escape' && !busy && !benchmark && onClose();
 </script>
 
 <svelte:window onkeydown={onKey} onresize={fold} />
 
+{#if benchmark}
+  <Benchmark card={card.name} onBack={returnToEngine} />
+{:else}
 <div class="veil">
   <div class="sheet eng" role="dialog" aria-modal="true" use:trap aria-labelledby="eng-t" bind:this={sheet} onscroll={fold}>
     <div class="label">Engine</div>
@@ -99,10 +116,9 @@
             <dt>Tuning</dt>
             <dd>
               {#if d.card.tuning}
-                <b class="c">Tuning now</b>
+                <b class="c">{d.card.measuring ? 'Measuring speed' : 'Preparing the second build'}</b>
                 <span>
-                  {d.card.changed === 'driver' ? 'The driver is new since the last time. ' : d.card.changed === 'card' ? 'This card is new on this PC. ' : ''}The
-                  app is timing two builds of its key program on real batches and will keep the faster one. The hunt carries on meanwhile.
+                  {d.card.changed === 'driver' ? 'The driver is new since the last time. ' : d.card.changed === 'card' ? 'This card is new on this PC. ' : ''}Timing runs during a hunt. Keep VanityVault in focus and pause other GPU work while it measures. Switching windows restarts timing when you return. Your hunt continues.
                 </span>
               {:else if t && t.stock_rate > 0}
                 <b>
@@ -124,7 +140,7 @@
               {/if}
               {#if t && !d.card.tuning}
                 {#if again || t.redo}
-                  <span class="ok">The card is timed again the next time VanityVault starts.</span>
+                  <span class="ok">On your first hunt after restarting, keep VanityVault in focus while the card is timed.</span>
                 {:else}
                   <button class="btn sm" onclick={retune}>Time it again at next start</button>
                 {/if}
@@ -132,25 +148,21 @@
             </dd>
           </div>
         {/if}
-        {#if canShare && t}
+        {#if card.state === 'ready' && !card.tuning}
           <div>
-            <dt>Share</dt>
+            <dt>Benchmark</dt>
             <dd>
-              {#if t.shared === 'yes'}
-                <b class="g">Shared. Thank you.</b>
-                <span>This card's speed helps show honest expected speeds on vanityvault.no.</span>
-              {:else}
-                <b>{t.shared === 'no' ? 'Not shared' : "Share this card's speed?"}</b>
-                <span>
-                  It helps us show honest expected speeds on vanityvault.no. What goes: the card's name, its driver version, the app version
-                  and the measured speeds. Nothing about you, your vault or your keys, and no account. You see the exact message before it is sent.
-                </span>
-                <span class="acts">
-                  <button class="btn sm pri" disabled={busy} onclick={() => share(true)}>{t.shared === 'no' ? 'Share after all' : 'Share'}&hellip;</button>
-                  {#if t.shared === ''}<button class="btn sm" disabled={busy} onclick={() => share(false)}>No thanks</button>{/if}
-                </span>
-                {#if err}<span class="bad">{err}</span>{/if}
+              {#if t?.benchmark_rate}
+                <b class="g">{(t.benchmark_rate / 1e6).toFixed(2)} million keys a second</b>
+                <span>Last Maximum benchmark · 15-second average{t.shared === 'yes' ? ' · Shared' : ''}</span>
               {/if}
+              <span>Run a separate 20-second test to share a speed on vanityvault.no. Sharing is optional. Your hunt speeds stay on this PC.</span>
+              {#if huntLive}<span class="c">Stop the hunt before benchmarking.</span>{/if}
+              <span class="acts">
+                <button class="btn sm pri" disabled={busy || huntLive} onclick={() => (benchmark = true)}>Benchmark GPU…</button>
+                {#if t?.shared === ''}<button class="btn sm" disabled={busy} onclick={decline}>No thanks</button>{/if}
+              </span>
+              {#if err}<span class="bad">{err}</span>{/if}
             </dd>
           </div>
         {/if}
@@ -165,6 +177,7 @@
     {/if}
   </div>
 </div>
+{/if}
 
 <style>
   .eng {

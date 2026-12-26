@@ -1,6 +1,6 @@
 // The UI's only door to the Rust core. A private key crosses it in one case only:
 // when the user asks to see or export one. Otherwise the UI gets addresses, progress and status.
-import { invoke } from '@tauri-apps/api/core';
+import { Channel, invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { getVersion } from '@tauri-apps/api/app';
@@ -21,7 +21,11 @@ export type Estimate = { mean: number; words: number; listMean: number; soon: nu
 // The graphics card: 'starting' while it is set up and checked, 'restarting' while that is done again after its driver failed, 'ready' when hunts use it, 'none' when this PC hunts on the processor.
 // `note` is a few words about the card's tuning ("tuned +18%"), or empty. `tuning` is true while the engine is finding the card's fastest build.
 // `driver` is the card's driver version, `vendor` its maker, and `changed` says what is new since the card was last timed on this PC.
-export type Card = { state: 'starting' | 'restarting' | 'ready' | 'none'; name: string; note: string; tuning: boolean; driver: string; vendor: '' | 'nvidia' | 'amd' | 'intel'; changed: '' | 'driver' | 'card' };
+export type Card = { state: 'starting' | 'restarting' | 'ready' | 'none'; name: string; note: string; tuning: boolean; measuring?: boolean; driver: string; vendor: '' | 'nvidia' | 'amd' | 'intel'; changed: '' | 'driver' | 'card' };
+export type BenchmarkEvent =
+  | { phase: 'warmup' | 'measuring'; remaining: number }
+  | { phase: 'done'; rate: number }
+  | { phase: 'failed'; message: string };
 // `cpu` is the processor's own name for itself.
 export type About = { threads: number; cpu: string; card: Card };
 // One card's timing, as kept in tune.json next to the vault file. Speeds are keys per second; `at` is seconds since 1970.
@@ -33,6 +37,7 @@ export type Tuned = {
   stock_rate: number;
   alt_rate: number;
   best_rate: number;
+  benchmark_rate?: number | null;
   at: number;
   problem: string;
   shared: '' | 'yes' | 'no';
@@ -84,6 +89,12 @@ const real = {
   engineDetails: () => invoke<EngineDetails>('engine_details'),
   engineSetProfile: (profile: GpuProfile) => invoke<void>('engine_set_profile', { profile }),
   engineRetune: () => invoke<void>('engine_retune'),
+  engineBenchmark: (cb: (event: BenchmarkEvent) => void) => {
+    const progress = new Channel<BenchmarkEvent>();
+    progress.onmessage = cb;
+    return invoke<void>('engine_benchmark', { progress });
+  },
+  engineCancelBenchmark: () => invoke<void>('engine_cancel_benchmark'),
   // Yes opens the Send window with the exact message; "Don't send" there rejects, and nothing is sent.
   engineShare: (yes: boolean) => invoke<void>('engine_share', { yes }),
   onAbout: (cb: (a: About) => void) => sub('engine-about', cb),
@@ -230,6 +241,8 @@ function mock(): typeof real {
   let timer = 0;
   let ready = false;
   let profile: GpuProfile = 'desktop';
+  let stopBenchmark: ((message: string) => void) | null = null;
+  let freshRate = 0;
   const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
   const est = (s: string, e: string, list: string, soonTries = 0): Estimate => {
     const words = list.split(/[\s,;]+/).filter(Boolean);
@@ -246,10 +259,44 @@ function mock(): typeof real {
   };
   return {
     about: async () => ({ threads: 15, cpu: 'Preview Processor 9000', card: { state: 'starting', name: '', note: '', tuning: false, driver: '', vendor: '', changed: '' } }),
-    engineDetails: async () => ({ cpu: 'Preview Processor 9000', threads: 15, card: { ...previewCard, tuning: false }, tuned: { ...previewTuned } }),
+    engineDetails: async () => ({ cpu: 'Preview Processor 9000', threads: 15, card: { ...previewCard }, tuned: { ...previewTuned } }),
     engineSetProfile: async (next) => { profile = next; },
     engineRetune: async () => void (previewTuned.redo = true),
-    engineShare: async (yes) => void (previewTuned.shared = yes ? 'yes' : 'no'),
+    engineBenchmark: async (cb) => {
+      if (stopBenchmark) throw 'A benchmark is already running.';
+      freshRate = 0;
+      let left = 20;
+      const blur = () => stopBenchmark?.('VanityVault lost focus. This result was discarded. Keep this window in front and try again.');
+      const done = () => {
+        clearInterval(id);
+        window.removeEventListener('blur', blur);
+        stopBenchmark = null;
+      };
+      const report = () => cb(left > 15 ? { phase: 'warmup', remaining: left - 15 } : { phase: 'measuring', remaining: left });
+      const id = window.setInterval(() => {
+        if (--left > 0) return report();
+        done();
+        previewTuned.benchmark_rate = freshRate = 151_230_000;
+        previewTuned.shared = 'no';
+        cb({ phase: 'done', rate: freshRate });
+      }, 1000);
+      stopBenchmark = (message) => { done(); cb({ phase: 'failed', message }); };
+      window.addEventListener('blur', blur);
+      report();
+    },
+    engineCancelBenchmark: async () => {
+      stopBenchmark?.('Benchmark cancelled. Nothing was sent.');
+      freshRate = 0;
+    },
+    engineShare: async (yes) => {
+      if (yes) {
+        if (!freshRate) throw 'Run a fresh benchmark first.';
+        const { app, choice } = previewTuned;
+        await ask('speed', { card: previewCard.name, driver: previewCard.driver, app, choice, benchmark_version: 1, benchmark_rate: freshRate });
+      }
+      freshRate = 0;
+      previewTuned.shared = yes ? 'yes' : 'no';
+    },
     onAbout: (cb) => {
       aboutCbs.add(cb);
       const id = setTimeout(() => ((ready = true), cb({ threads: 15, cpu: 'Preview Processor 9000', card: { ...previewCard } })), 12000);

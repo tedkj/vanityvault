@@ -155,6 +155,9 @@ pub struct Tuned {
     /// The best speed the build in use has held for 30 seconds on this PC, in keys per second.
     #[serde(default)]
     pub best_rate: f64,
+    /// Last completed local benchmark. For display only, never a source for Share.
+    #[serde(default)]
+    pub benchmark_rate: Option<u64>,
     /// Whether the user shared this result: "" (not asked yet), "yes" or "no".
     #[serde(default)]
     pub shared: String,
@@ -233,6 +236,7 @@ pub struct Gpu {
     span: Lap,
     profile: Profile,
     last_batch: Option<(usize, Duration)>,
+    timing_focus: Option<u64>,
     tune: Tune,
     /// Where the answer is remembered, once the engine has been told.
     record: Option<PathBuf>,
@@ -356,6 +360,7 @@ impl Gpu {
             span: Lap::default(),
             profile: Profile::default(),
             last_batch: None,
+            timing_focus: None,
             tune: Tune::Off,
             record: None,
             note: String::new(),
@@ -421,6 +426,7 @@ impl Gpu {
         }
         if !self.nvidia {
             self.tune = Tune::Clocking { lap: Lap::default() };
+            self.say("measuring speed".into());
             return;
         }
         let context = self.context.clone();
@@ -450,9 +456,17 @@ impl Gpu {
         self.note.clone()
     }
 
-    /// True while the second build is being made or the two are being timed.
+    /// Includes setup, when the user can still work in other windows.
     pub fn tuning(&self) -> bool {
-        matches!(self.tune, Tune::Building { .. } | Tune::Timing { .. })
+        !matches!(self.tune, Tune::Off)
+    }
+
+    pub fn measuring(&self) -> bool {
+        matches!(self.tune, Tune::Clocking { .. } | Tune::Timing { .. })
+    }
+
+    pub fn active_build(&self) -> &'static str {
+        if self._alt.is_some() { ALT } else { STOCK }
     }
 
     /// A record for this card with everything but the result filled in.
@@ -471,6 +485,7 @@ impl Gpu {
             at: now(),
             problem: String::new(),
             best_rate: 0.0,
+            benchmark_rate: None,
             shared: String::new(),
             redo: false,
         }
@@ -504,6 +519,7 @@ impl Gpu {
         match built.and_then(|program| Ok((self.proven(&program)?, program))) {
             Ok((alt, program)) => {
                 self.tune = Tune::Timing { alt, program, build_secs, hunted: secs, during, stock: Lap::default(), other: Lap::default(), turn: 0 };
+                self.say("measuring speed".into());
             }
             Err(problem) => self.settle(Tuned { build_secs, hunted_during_build_secs: secs, rate_during_build: during, problem, ..self.blank() }),
         }
@@ -671,6 +687,10 @@ impl Gpu {
         }
         self.steady = 0;
         self.span = Lap::default();
+        self.reset_measurement();
+    }
+
+    fn reset_measurement(&mut self) {
         match &mut self.tune {
             Tune::Timing { stock, other, turn, .. } => {
                 *stock = Lap::default();
@@ -682,15 +702,8 @@ impl Gpu {
         }
     }
 
-    /// Makes and checks one batch of keys. Returns how many were tried and the seeds whose
-    /// address the card says matched.
-    pub fn batch(&mut self) -> Result<(u64, Vec<Seed>), Trouble> {
-        self.tune_step();
-        // While the two builds are being timed they take turns, batch by batch. Both do real
-        // hunting, so the timing costs the hunt nothing.
-        let alt_turn = matches!(&self.tune, Tune::Timing { turn, .. } if turn % 2 == 1);
-        let t0 = Instant::now();
-        let items = self.items;
+    /// One normal, checked batch. The caller decides what to time or keep.
+    fn execute(&mut self, profile: Profile, items: usize, alt_turn: bool) -> Result<(u64, Vec<Seed>), Trouble> {
         // A fresh random key for this batch's seeds.
         let mut base = Zeroizing::new([0u8; 32]);
         OsRng.fill_bytes(&mut base[..]);
@@ -702,7 +715,7 @@ impl Gpu {
                 Tune::Timing { alt, .. } if alt_turn => alt,
                 _ => &self.grind,
             };
-            let (kernel, local) = match self.profile {
+            let (kernel, local) = match profile {
                 Profile::Desktop => (&build.desktop, self.local),
                 Profile::Maximum => (&build.maximum, self.local.min(build.maximum_local)),
             };
@@ -759,13 +772,63 @@ impl Gpu {
             }
         }
 
+        Ok(((items * K) as u64, seeds))
+    }
+
+    /// Standard workload with its own batch controller. Nothing from the user's
+    /// hunt is loaded or recorded. The next hunt always uploads its own inputs.
+    pub fn benchmark(&mut self, check: impl Fn() -> Result<(), String>, progress: impl FnMut(bool, u64)) -> Result<u64, String> {
+        if self.tuning() {
+            return Err("Finish tuning the graphics card before benchmarking.".into());
+        }
+        check()?;
+        let pattern = Pattern::parse("zzzzzzzzzz", "zzzzzzzzzz", false)?;
+        self.set_list(None)?;
+        self.set_pattern(Some(&pattern))?;
+        let mut items = ITEMS_START;
+        let result = time_benchmark(check, progress, || {
+            let start = Instant::now();
+            let (made, hits) = self.execute(Profile::Maximum, items, false).map_err(|e| match e {
+                Trouble::Hiccup(message) | Trouble::Lied(message) => message,
+            })?;
+            drop(hits);
+            items = Profile::Maximum.next_items(items, self.local, start.elapsed());
+            Ok(made)
+        }, Instant::now);
+        self.wipe();
+        self.set_pattern(None)?;
+        result
+    }
+
+    #[cfg(test)]
+    fn batch(&mut self) -> Result<(u64, Vec<Seed>), Trouble> {
+        self.hunt_batch(|| Some(0))
+    }
+
+    /// The focus generation changes on every interruption, including a brief
+    /// switch away and back during a single batch. A hunt always keeps its work.
+    pub fn hunt_batch(&mut self, focus: impl Fn() -> Option<u64>) -> Result<(u64, Vec<Seed>), Trouble> {
+        self.tune_step();
+        let before = focus();
+        if self.measuring() && before != self.timing_focus {
+            self.reset_measurement();
+            self.timing_focus = before;
+        }
+        let alt_turn = before.is_some() && matches!(&self.tune, Tune::Timing { turn, .. } if turn % 2 == 1);
+        let t0 = Instant::now();
+        let items = self.items;
+        let (made, seeds) = self.execute(self.profile, items, alt_turn)?;
         let took = t0.elapsed();
         self.last_batch = Some((items, took));
-        let made = (items * K) as u64;
+        let uninterrupted = before.is_some() && before == focus();
+        if self.measuring() && !uninterrupted {
+            self.reset_measurement();
+            self.timing_focus = None;
+        }
         match &mut self.tune {
             // Let the new size settle after switching, then hold it fixed
             // while the two builds take turns.
-            Tune::Timing { stock, other, turn, .. } if self.steady >= 4 => {
+            Tune::Timing { stock, other, turn, .. } if uninterrupted && self.steady >= 4 => {
                 let lap = if alt_turn { other } else { stock };
                 if lap.begun {
                     lap.keys += made;
@@ -778,7 +841,7 @@ impl Gpu {
                 self.warm += took.as_secs_f64();
                 let settled = self.warm >= TUNE_WARM_SECS && self.steady >= 4;
                 match &mut *state {
-                    Tune::Clocking { lap } if settled => {
+                    Tune::Clocking { lap } if settled && uninterrupted => {
                         lap.keys += made;
                         lap.secs += took.as_secs_f64();
                     }
@@ -801,7 +864,9 @@ impl Gpu {
                 }
             }
         }
-        self.tune_finish();
+        if uninterrupted {
+            self.tune_finish();
+        }
         if self.span.secs >= BEST_SECS {
             let rate = std::mem::take(&mut self.span).rate();
             // Half a percent more is news; less is noise, and not worth a write to disk.
@@ -815,6 +880,41 @@ impl Gpu {
         }
         Ok((made, seeds))
     }
+}
+
+/// Version 1 uses the selected build on Maximum with no list and a fixed
+/// ten-character prefix and suffix. Count only complete measured batches.
+pub const BENCHMARK_VERSION: u32 = 1;
+fn time_benchmark(
+    check: impl Fn() -> Result<(), String>,
+    mut progress: impl FnMut(bool, u64),
+    mut batch: impl FnMut() -> Result<u64, String>,
+    now: impl Fn() -> Instant,
+) -> Result<u64, String> {
+    for (measuring, seconds) in [(false, 5), (true, 15)] {
+        let mut remaining = seconds;
+        check()?;
+        progress(measuring, remaining);
+        let start = now();
+        let mut keys = 0;
+        loop {
+            check()?;
+            keys += batch()?;
+            let elapsed = now().duration_since(start);
+            check()?;
+            if elapsed.as_secs() >= seconds {
+                if measuring {
+                    return Ok((keys as f64 / elapsed.as_secs_f64()).round() as u64);
+                }
+                break;
+            }
+            if seconds - elapsed.as_secs() != remaining {
+                remaining = seconds - elapsed.as_secs();
+                progress(measuring, remaining);
+            }
+        }
+    }
+    unreachable!()
 }
 
 /// The argument that makes this program compile the second build and exit (see `build_second`).
@@ -884,6 +984,14 @@ pub fn redo(path: &Path, card: &str, driver: &str) {
     edit(path, card, driver, |t| t.redo = true);
 }
 
+pub fn save_benchmark(path: &Path, card: &str, driver: &str, rate: u64) {
+    edit(path, card, driver, |t| {
+        t.benchmark_rate = Some(rate);
+        // An older submission never means this new score was shared.
+        t.shared = "no".into();
+    });
+}
+
 /// The user's answer to "share this result?": "yes" or "no".
 pub fn set_shared(path: &Path, card: &str, driver: &str, shared: &str) {
     edit(path, card, driver, |t| t.shared = shared.into());
@@ -899,6 +1007,77 @@ mod tests {
     use super::*;
     use crate::list::Words;
     use crate::pattern::ALPHABET;
+
+    #[test]
+    fn benchmark_counts_only_complete_measured_batches_and_actual_seconds() {
+        use std::cell::Cell;
+        let t = Instant::now();
+        let ms = Cell::new(0u64);
+        let mut updates = Vec::new();
+        let rate = time_benchmark(
+            || Ok(()),
+            |measure, left| updates.push((measure, left)),
+            || {
+                // 600 ms batches give 5.4 seconds of warmup and exactly 15 timed seconds.
+                let warm = ms.get() < 5400;
+                ms.set(ms.get() + 600);
+                Ok(if warm { 1 } else { 60_000 })
+            },
+            || t + Duration::from_millis(ms.get()),
+        ).unwrap();
+        assert_eq!(rate, 100_000);
+        assert_eq!(ms.get(), 20_400);
+        assert_eq!(updates, (1..=5).rev().map(|n| (false, n)).chain((1..=15).rev().map(|n| (true, n))).collect::<Vec<_>>());
+        ms.set(0);
+        let overrun = time_benchmark(|| Ok(()), |_, _| {}, || {
+            ms.set(ms.get() + 800);
+            Ok(80_000)
+        }, || t + Duration::from_millis(ms.get())).unwrap();
+        assert_eq!(overrun, 100_000);
+        assert_eq!(ms.get(), 20_800);
+    }
+
+    #[test]
+    fn benchmark_rejects_interrupted_warmup_measurement_and_last_batch() {
+        use std::cell::Cell;
+        for stop in [0, 3, 5, 10, 20] {
+            let start = Instant::now();
+            let tick = Cell::new(0u64);
+            let result = time_benchmark(
+                || if tick.get() >= stop { Err("cancelled".into()) } else { Ok(()) },
+                |_, _| {},
+                || { tick.set(tick.get() + 1); Ok(50_000) },
+                || start + Duration::from_secs(tick.get()),
+            );
+            assert_eq!(result.unwrap_err(), "cancelled");
+            assert_eq!(tick.get(), stop);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn card_focused_benchmark_is_isolated() {
+        let mut gpu = Gpu::open().expect("open");
+        println!("Ready for isolated benchmark on {}", gpu.name);
+        let items = gpu.items;
+        let mut events = Vec::new();
+        let mut started = None;
+        let t = Instant::now();
+        let rate = gpu.benchmark(|| Ok(()), |measuring, left| {
+            if measuring && started.is_none() { started = Some(t.elapsed()); }
+            events.push((measuring, left));
+        }).unwrap();
+        let measured = t.elapsed() - started.unwrap();
+        assert!(started.unwrap() >= Duration::from_secs(5) && measured >= Duration::from_secs(15));
+        assert_eq!(events[0], (false, 5));
+        assert!(events.contains(&(true, 15)));
+        assert!(rate > 0);
+        assert_eq!(gpu.profile, Profile::Desktop);
+        assert_eq!((gpu.items, gpu.npat, gpu.starts, gpu.ends), (items, 0, 0, 0));
+        assert_eq!((gpu.span.keys, gpu.span.secs, gpu.best), (0, 0.0, 0.0));
+        println!("Maximum test on {} ({}) {:.2}M/s, warmup {:.3}s, measured {:.3}s",
+            gpu.name, gpu.active_build(), rate as f64 / 1e6, started.unwrap().as_secs_f64(), measured.as_secs_f64());
+    }
 
     #[test]
     fn gpu_profile_defaults_to_desktop_and_accepts_only_the_two_modes() {
@@ -979,6 +1158,7 @@ mod tests {
         std::fs::write(&path, old).unwrap();
         let t = tuned_for(&path, "Card A", "1.0").expect("the record");
         assert_eq!((t.shared.as_str(), t.redo, t.best_rate), ("", false, 0.0));
+        assert_eq!(t.benchmark_rate, None);
         assert_eq!(t.note(), "tuned +17%");
         assert!(tuned_for(&path, "Card A", "2.0").is_none());
         assert!(tuned_for(&path, "Card B", "1.0").is_none());
@@ -988,6 +1168,11 @@ mod tests {
         set_shared(&path, "Card B", "1.0", "no");
         let t = tuned_for(&path, "Card A", "1.0").unwrap();
         assert_eq!((t.shared.as_str(), t.redo), ("yes", true));
+        save_benchmark(&path, "Card A", "1.0", 123_456);
+        let fresh = tuned_for(&path, "Card A", "1.0").unwrap();
+        assert_eq!(fresh.benchmark_rate, Some(123_456));
+        assert_eq!(fresh.shared, "no");
+        assert_eq!((fresh.stock_rate, fresh.alt_rate, fresh.best_rate), (t.stock_rate, t.alt_rate, t.best_rate));
         assert_eq!(remembered(&path).len(), 1);
         let _ = std::fs::remove_file(&path);
     }
@@ -1184,6 +1369,22 @@ mod tests {
             assert!(t0.elapsed().as_secs() < 1200, "the card was never tuned");
             fits(gpu.batch().unwrap().1);
             if !switched && matches!(gpu.tune, Tune::Timing { turn, .. } if turn >= 4) {
+                // Lose and regain focus entirely within one batch. The hunt
+                // still returns its matches, but neither timing sample survives.
+                let focus = std::cell::Cell::new(0u64);
+                let (_, matched) = gpu.hunt_batch(|| {
+                    let value = focus.get();
+                    focus.set(value + 2);
+                    Some(value)
+                }).unwrap();
+                fits(matched);
+                let Tune::Timing { stock, other, turn, .. } = &gpu.tune else { panic!("lost the compiled build") };
+                assert_eq!((stock.keys, other.keys, *turn), (0, 0, 0));
+                fits(gpu.hunt_batch(|| None).unwrap().1);
+                assert!(matches!(gpu.tune, Tune::Timing { turn: 0, .. }));
+                for _ in 0..6 {
+                    fits(gpu.batch().unwrap().1);
+                }
                 gpu.set_profile(Profile::Maximum);
                 assert_eq!(gpu.steady, 0);
                 let Tune::Timing { stock, other, turn, .. } = &gpu.tune else { panic!("lost the compiled build") };

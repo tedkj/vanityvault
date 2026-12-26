@@ -23,6 +23,7 @@
   let about = $state<About>({ threads: 0, cpu: '', card: { state: 'starting', name: '', note: '', tuning: false, driver: '', vendor: '', changed: '' } });
   // The Engine window, and whether the question about sharing the card's speed is still open.
   let engineOpen = $state(false);
+  let focused = $state(document.hasFocus());
   const MAKER = { nvidia: 'NVIDIA', amd: 'AMD', intel: 'Intel', '': '' } as const;
   let gpuProfile = $state<GpuProfile>('desktop');
   let profileError = $state(false);
@@ -49,15 +50,13 @@
   let mainEl = $state<HTMLElement>();
   let gateEl = $state<HTMLElement>();
   let details = $state<EngineDetails | null>(null);
-  const askShare = $derived(!!details?.tuned && details.tuned.stock_rate > 0 && details.tuned.best_rate > 0 && details.tuned.shared === '' && !about.card.tuning);
+  const askShare = $derived(about.card.state === 'ready' && !about.card.tuning && !!details?.tuned && !details.tuned.redo && details.tuned.shared === '');
   $effect(() => {
     // Read again whenever the card's state or its tuning changes.
     void [about.card.state, about.card.note, about.card.tuning];
-    const read = () => engine.engineDetails().then((d) => (details = d));
-    read();
-    // The card's best 30-second speed arrives a while after the tuning, with no event of its own.
-    const again = setInterval(read, 20_000);
-    return () => clearInterval(again);
+    let live = true;
+    engine.engineDetails().then((d) => { if (live) details = d; });
+    return () => { live = false; };
   });
 
   // A response to an earlier request must not repopulate the list after locking or deletion.
@@ -282,7 +281,7 @@
   });
 </script>
 
-<svelte:window onpointerdown={touch} onkeydown={touch} onwheel={touch} />
+<svelte:window onpointerdown={touch} onkeydown={touch} onwheel={touch} onfocus={() => (focused = true)} onblur={() => (focused = false)} />
 
 <div class="shell">
   <header data-tauri-drag-region>
@@ -326,6 +325,21 @@
             >Maximum</button>
           </div>
           {#if profileError}<div class="profile-error" role="alert">Couldn’t apply the GPU profile. Try again.</div>{/if}
+          {#if about.card.tuning}
+            <div class="timing" role="status">
+              {#if huntLive && about.card.measuring}
+                {#if focused}
+                  <strong>Measuring GPU speed</strong>
+                  Keep this window in focus. Pause other GPU work.
+                {:else}
+                  <strong>Timing paused</strong>
+                  Return to restart timing. Your hunt continues.
+                {/if}
+              {:else}
+                Keep this window in focus when GPU timing starts.
+              {/if}
+            </div>
+          {/if}
           {#if feet}<div class="soon">{huntLive ? "Currently also heating someone's feet. \u{1F9B6}" : "Idle, and someone's feet are getting cold. \u{1F9B6}"}</div>{/if}
         {:else}
           <b>CPU</b>
@@ -366,7 +380,7 @@
       <MoreBelow host={gateEl} />
     </main>
   {/if}
-  {#if engineOpen}<EngineSheet {gpuProfile} onClose={() => (engineOpen = false)} onChanged={() => engine.engineDetails().then((d) => (details = d))} />{/if}
+  {#if engineOpen}<EngineSheet {gpuProfile} {huntLive} card={about.card} onClose={() => (engineOpen = false)} onChanged={() => engine.engineDetails().then((d) => (details = d))} />{/if}
 {#if newKey.value}<SaveKey />{/if}
 {#if closeErr}
   <div class="veil closing">
@@ -567,6 +581,19 @@
     color: var(--red);
     margin-top: 6px;
     line-height: 1.4;
+  }
+  .timing {
+    margin-top: 10px;
+    padding-top: 9px;
+    border-top: 1px solid var(--line);
+    line-height: 1.45;
+    color: var(--text);
+  }
+  .timing strong {
+    display: block;
+    margin-bottom: 3px;
+    color: #f5c467;
+    font-weight: 550;
   }
   .eng .soon {
     color: var(--dim);

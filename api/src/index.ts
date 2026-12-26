@@ -392,12 +392,20 @@ const calls: Record<string, (b: Body, env: Env, req: Request) => Promise<unknown
       return v as number;
     };
     if (b.choice !== 'stock' && b.choice !== 'reg128') throw new Fail(400, 'Bad choice.');
-    const row = [now(), text(b.card, 'card', 80), text(b.driver, 'driver', 40), text(b.app, 'app version', 24), b.choice, rate(b.stock_rate, 'speed', 10_000), rate(b.alt_rate, 'speed', 0), rate(b.best_rate, 'speed', 0)];
-    const today = await env.DB.prepare('SELECT COUNT(*) AS n FROM speeds WHERE at > ?').bind(now() - 86_400).first<{ n: number }>();
+    const card = [now(), text(b.card, 'card', 80), text(b.driver, 'driver', 40), text(b.app, 'app version', 24), b.choice];
+    const benchmark = 'benchmark_version' in b || 'benchmark_rate' in b;
+    if (benchmark && (b.benchmark_version !== 1 || Object.keys(b).length !== 6)) throw new Fail(400, 'Bad benchmark format.');
+    const row = benchmark
+      ? [...card, 1, rate(b.benchmark_rate, 'benchmark speed', 10_000)]
+      : [...card, rate(b.stock_rate, 'speed', 10_000), rate(b.alt_rate, 'speed', 0), rate(b.best_rate, 'speed', 0)];
+    const today = await env.DB.prepare(
+      'SELECT (SELECT COUNT(*) FROM speeds WHERE at > ?1) + (SELECT COUNT(*) FROM speed_benchmarks WHERE at > ?1) AS n'
+    ).bind(now() - 86_400).first<{ n: number }>();
     if ((today?.n ?? 0) >= SPEEDS_A_DAY) throw new Fail(429, 'Enough results for today, thank you. Try again tomorrow.');
-    await env.DB.prepare('INSERT INTO speeds (at, card, driver, app, choice, stock_rate, alt_rate, best_rate) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-      .bind(...row)
-      .run();
+    const insert = benchmark
+      ? 'INSERT INTO speed_benchmarks (at, card, driver, app, choice, benchmark_version, benchmark_rate) VALUES (?, ?, ?, ?, ?, ?, ?)'
+      : 'INSERT INTO speeds (at, card, driver, app, choice, stock_rate, alt_rate, best_rate) VALUES (?, ?, ?, ?, ?, ?, ?, ?)';
+    await env.DB.prepare(insert).bind(...row).run();
     return { ok: true };
   },
 };

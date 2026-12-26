@@ -94,7 +94,7 @@
     {#if gpuTuning}
       <div class="tune">
         <span class="label"><i></i>Tuning</span>
-        {gpuChanged === 'driver' ? 'new driver: finding its fastest setting' : gpuChanged === 'card' ? 'new card: finding its fastest setting' : 'finding this card\u2019s fastest setting'}
+        {gpuChanged === 'driver' ? 'New driver · ' : gpuChanged === 'card' ? 'New card · ' : ''}Keep this window in focus
       </div>
     {/if}
     <div class="art" class:windy={hottest > 0.55} class:shaking={hottest > 0.7} style:--shake="{Math.max(0, hottest - 0.7) * 5}px">

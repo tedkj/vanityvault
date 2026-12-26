@@ -70,6 +70,14 @@ export const FAQ: Faq = [
         ],
       },
       {
+        q: 'Why keep VanityVault in focus during GPU timing?',
+        a: [
+          'Switching windows or running a game or render can affect the speed. During the first hunt or a retune, switching windows restarts timing when you return. Your hunt carries on.',
+          'To share a speed, stop the hunt and choose Benchmark GPU in the Engine window. Keep VanityVault in front for 5 seconds of warmup and 15 seconds of measurement. Leaving the window discards the test and lets you retry.',
+          'The benchmark uses Maximum with a fixed pattern and no list. It saves no keys and leaves your normal GPU profile unchanged. Only a fresh result can be shared. You see the exact message before you decide whether to send it.',
+        ],
+      },
+      {
         q: 'Should I choose Desktop or Maximum?',
         a: [
           'Choose Desktop if you’re using the PC while it hunts. The graphics card works in shorter batches to keep the desktop responsive. Maximum uses larger batches for speed and may use more power. Stop waits for the current batch to finish.',

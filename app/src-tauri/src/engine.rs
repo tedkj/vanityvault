@@ -160,6 +160,8 @@ pub struct Card {
     note: String,
     /// True while the engine is finding the card's fastest build.
     tuning: bool,
+    /// Actual on-card timing, after driver setup. Focus matters during this phase.
+    measuring: bool,
     driver: String,
     /// "nvidia", "amd", "intel" or empty.
     vendor: &'static str,
@@ -217,7 +219,9 @@ fn tune_file(app: &AppHandle) -> Result<PathBuf, String> {
 
 pub struct Engine {
     run: Mutex<Option<Arc<AtomicBool>>>,
-    focused: AtomicBool,
+    // Even generations are focused. A brief switch away and back invalidates a sample.
+    focus: AtomicU64,
+    benchmark: Mutex<Benchmark>,
     // The GPU lock is held for the whole hunt. Changing profiles must not wait for it.
     profile: Mutex<gpu::Profile>,
     gpu: Arc<Mutex<Option<Gpu>>>,
@@ -289,7 +293,7 @@ fn open_card(app: &AppHandle) -> Result<(Gpu, Card), String> {
         if let Ok(path) = tune_file(app) {
             g.tune(path);
         }
-        let now = Card { state: "ready", name: g.name.clone(), note: g.note(), tuning: g.tuning(), driver: g.driver.clone(), vendor: g.vendor, changed: g.changed };
+        let now = Card { state: "ready", name: g.name.clone(), note: g.note(), tuning: g.tuning(), measuring: g.measuring(), driver: g.driver.clone(), vendor: g.vendor, changed: g.changed };
         g.take_note();
         Ok((g, now))
     }))
@@ -328,6 +332,9 @@ fn lock_all(app: &AppHandle) -> Result<(), String> {
         let mut vault = shared.held();
         let locked = if engine.hunting() { vault.lock_for_hunt() } else { vault.lock() };
         let still_open = vault.status() == "open";
+        if !still_open {
+            engine.benchmark.held().cancel();
+        }
         // Cancel pending prompts under the vault mutex. Even a quick unlock
         // cannot resume the old backup while forget() waits for the network.
         let closing = (!still_open).then(|| ask.close());
@@ -353,7 +360,8 @@ impl Default for Engine {
         let card = Card { state: "starting", ..Card::default() };
         Self {
             run: Mutex::default(),
-            focused: AtomicBool::new(true),
+            focus: AtomicU64::new(0),
+            benchmark: Mutex::default(),
             profile: Mutex::default(),
             gpu: Arc::default(),
             card: Arc::new(Mutex::new(card)),
@@ -366,7 +374,18 @@ impl Default for Engine {
 
 impl Engine {
     pub(crate) fn set_focus(&self, focused: bool) {
-        self.focused.store(focused, Ordering::Relaxed);
+        let _ = self.focus.try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+            ((v % 2 == 0) != focused).then(|| v.wrapping_add(1))
+        });
+    }
+
+    fn focus_token(&self) -> Option<u64> {
+        let value = self.focus.load(Ordering::SeqCst);
+        (value % 2 == 0).then_some(value)
+    }
+
+    pub(crate) fn cancel_benchmark(&self) {
+        self.benchmark.held().cancel();
     }
 
     pub(crate) fn stop(&self) {
@@ -583,7 +602,7 @@ impl Hunt {
     /// Each group gets its own stop flag. A driver error just after a handoff can switch the
     /// hunt back to CPU before the old workers have checked their flags.
     fn on_cpu(&self) -> Arc<AtomicBool> {
-        let focused = self.app.state::<Engine>().focused.load(Ordering::Relaxed);
+        let focused = self.app.state::<Engine>().focus_token().is_some();
         *self.speed.held() = Speed::new(false, Instant::now(), self.tried.load(Ordering::Relaxed), focused);
         let active = Arc::new(AtomicBool::new(true));
         for _ in 0..threads() {
@@ -688,16 +707,17 @@ impl Hunt {
             if last_profile != Some(profile) {
                 gpu.set_profile(profile);
                 last_profile = Some(profile);
-                *self.speed.held() = Speed::new(true, Instant::now(), self.tried.load(Ordering::Relaxed), engine.focused.load(Ordering::Relaxed));
+                *self.speed.held() = Speed::new(true, Instant::now(), self.tried.load(Ordering::Relaxed), engine.focus_token().is_some());
             }
-            let (n, seeds) = gpu.batch()?;
+            let (n, seeds) = gpu.hunt_batch(|| engine.focus_token())?;
             let tried = self.tried.fetch_add(n, Ordering::Relaxed) + n;
-            self.speed.held().record(Instant::now(), tried, engine.focused.load(Ordering::Relaxed));
+            self.speed.held().record(Instant::now(), tried, engine.focus_token().is_some());
             if let Some(note) = gpu.take_note() {
                 let now = {
                     let mut c = card.held();
                     c.note = note;
                     c.tuning = gpu.tuning();
+                    c.measuring = gpu.measuring();
                     c.clone()
                 };
                 let _ = self.app.emit("engine-about", about_now(now));
@@ -759,7 +779,7 @@ impl Hunt {
             }
             let vault_error = self.vault.held().save_due().err().unwrap_or_default();
             let tried = self.tried.load(Ordering::Relaxed);
-            let (rate, gpu, focus_rates) = self.speed.held().read(Instant::now(), tried, engine.focused.load(Ordering::Relaxed));
+            let (rate, gpu, focus_rates) = self.speed.held().read(Instant::now(), tried, engine.focus_token().is_some());
             let tick = Tick {
                 hunt: self.id,
                 tried,
@@ -811,34 +831,163 @@ pub fn engine_details(app: AppHandle, engine: State<Engine>) -> Details {
     Details { cpu: cpu_name(), threads: threads(), card, tuned }
 }
 
+/// Only a completed, foreground benchmark in this Engine dialog can be shared.
+/// The last result in tune.json is for display only.
+#[derive(Clone, Serialize)]
+struct Score {
+    card: String,
+    driver: String,
+    app: &'static str,
+    choice: &'static str,
+    benchmark_version: u32,
+    benchmark_rate: u64,
+}
+
+#[derive(Default)]
+struct Benchmark {
+    running: bool,
+    cancelled: bool,
+    result: Option<Score>,
+}
+
+const FOCUS_LOST: &str = "VanityVault lost focus. This result was discarded. Keep this window in front and try again.";
+
+impl Benchmark {
+    fn begin(&mut self, hunting: bool, focus: Option<u64>) -> Result<u64, String> {
+        if self.running {
+            return Err("A benchmark is already running.".into());
+        }
+        if hunting {
+            return Err("Stop the hunt before benchmarking.".into());
+        }
+        let token = focus.ok_or(FOCUS_LOST)?;
+        self.result = None;
+        self.cancelled = false;
+        self.running = true;
+        Ok(token)
+    }
+
+    fn cancel(&mut self) {
+        self.cancelled = true;
+        self.result = None;
+    }
+
+    fn check(&self, start: u64, current: Option<u64>) -> Result<(), String> {
+        if self.cancelled {
+            return Err("Benchmark cancelled. Nothing was sent.".into());
+        }
+        if current != Some(start) {
+            return Err(FOCUS_LOST.into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "phase", rename_all = "lowercase")]
+pub enum BenchmarkEvent {
+    Warmup { remaining: u64 },
+    Measuring { remaining: u64 },
+    Done { rate: u64 },
+    Failed { message: String },
+}
+
+#[tauri::command]
+pub fn engine_cancel_benchmark(engine: State<Engine>) {
+    engine.cancel_benchmark();
+}
+
+#[tauri::command]
+pub fn engine_benchmark(
+    app: AppHandle,
+    engine: State<Engine>,
+    vault: State<SharedVault>,
+    progress: tauri::ipc::Channel<BenchmarkEvent>,
+) -> Result<(), String> {
+    let path = tune_file(&app)?;
+    let start = {
+        let open = vault.held();
+        if open.status() != "open" {
+            return Err("Unlock the vault before benchmarking.".into());
+        }
+        let card = engine.card.held().clone();
+        if card.state != "ready" || card.tuning {
+            return Err("Wait for the graphics card to finish tuning during a hunt.".into());
+        }
+        engine.benchmark.held().begin(engine.hunting(), engine.focus_token())?
+    };
+    let worker = std::thread::Builder::new().name("GPU benchmark".into()).spawn(move || {
+        let engine = app.state::<Engine>();
+        let check = || engine.benchmark.held().check(start, engine.focus_token());
+        let run = || -> Result<Score, String> {
+            check()?;
+            let mut guard = engine.gpu.try_lock().map_err(|_| "The graphics card is busy. Try again in a moment.")?;
+            let gpu = guard.as_mut().ok_or("The graphics card is unavailable.")?;
+            let rate = gpu.benchmark(check, |measuring, remaining| {
+                let event = if measuring { BenchmarkEvent::Measuring { remaining } } else { BenchmarkEvent::Warmup { remaining } };
+                if progress.send(event).is_err() {
+                    engine.cancel_benchmark();
+                }
+            })?;
+            Ok(Score {
+                card: gpu.name.clone(),
+                driver: gpu.driver.clone(),
+                app: env!("CARGO_PKG_VERSION"),
+                choice: gpu.active_build(),
+                benchmark_version: gpu::BENCHMARK_VERSION,
+                benchmark_rate: rate,
+            })
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+            .unwrap_or_else(|_| Err("The graphics driver interrupted the benchmark.".into()));
+        let event = {
+            let mut bench = engine.benchmark.held();
+            bench.running = false;
+            match bench.check(start, engine.focus_token()).and(result) {
+                Ok(score) => {
+                    let rate = score.benchmark_rate;
+                    gpu::save_benchmark(&path, &score.card, &score.driver, rate);
+                    bench.result = Some(score);
+                    BenchmarkEvent::Done { rate }
+                }
+                Err(message) => BenchmarkEvent::Failed { message },
+            }
+        };
+        let _ = progress.send(event);
+    });
+    if worker.is_err() {
+        engine.benchmark.held().running = false;
+        return Err("Could not start the benchmark.".into());
+    }
+    Ok(())
+}
+
 /// The card is timed again the next time the app starts.
 #[tauri::command]
 pub fn engine_retune(app: AppHandle, engine: State<Engine>) -> Result<(), String> {
     let card = engine.card.held().clone();
+    let mut bench = engine.benchmark.held();
+    if bench.running {
+        return Err("Wait for the benchmark to finish.".into());
+    }
+    bench.result = None;
     gpu::redo(&tune_file(&app)?, &card.name, &card.driver);
     Ok(())
 }
 
-/// The user's answer to "share this card's speed?". Yes sends the card's name, its driver, the
-/// app version, which build won and the measured speeds, and nothing else. It goes through the
-/// same ask-first wire as the backup, so the Send window shows the exact message first, and
-/// "Don't send" there leaves the question open. No is only written down.
+/// Only the core supplies the measured rate. The existing speed request
+/// always opens the Send dialog, even after granting automatic backup consent.
 #[tauri::command(async)]
 pub fn engine_share(app: AppHandle, engine: State<Engine>, backup: State<SharedBackup>, yes: bool) -> Result<(), String> {
     let card = engine.card.held().clone();
     let path = tune_file(&app)?;
     if yes {
-        let t = gpu::tuned_for(&path, &card.name, &card.driver).filter(|t| t.stock_rate > 0.0).ok_or("There is no measured speed for this card yet.")?;
-        backup.held().share(json!({
-            "card": t.card,
-            "driver": t.driver,
-            "app": t.app,
-            "choice": t.choice,
-            "stock_rate": t.stock_rate.round() as u64,
-            "alt_rate": t.alt_rate.round() as u64,
-            "best_rate": t.best_rate.round() as u64,
-        }))?;
+        let score = engine.benchmark.held().result.clone()
+            .filter(|s| s.card == card.name && s.driver == card.driver && card.state == "ready" && !card.tuning)
+            .ok_or("Run a fresh benchmark before sharing this card's speed.")?;
+        backup.held().share(json!(score))?;
     }
+    engine.benchmark.held().result = None;
     gpu::set_shared(&path, &card.name, &card.driver, if yes { "yes" } else { "no" });
     Ok(())
 }
@@ -873,6 +1022,12 @@ pub fn hunt_start(
         if vault.status() != "open" {
             return Err("Unlock the vault first, so there is somewhere safe to put the key.".into());
         }
+        // Hunt and benchmark reservations both happen under the vault lock.
+        let mut benchmark = engine.benchmark.held();
+        if benchmark.running {
+            return Err("Stop the GPU benchmark before starting a hunt.".into());
+        }
+        benchmark.result = None;
         // Counted as running before the vault is let go: a lock that comes right after this
         // sees the hunt and keeps a place for its finds.
         if let Some(old) = engine.run.held().replace(run.clone()) {
@@ -888,7 +1043,7 @@ pub fn hunt_start(
         list: words.map(|w| Arc::new(List::new(w))),
         run,
         tried: Arc::default(),
-        speed: Arc::new(Mutex::new(Speed::new(on_gpu, Instant::now(), 0, engine.focused.load(Ordering::Relaxed)))),
+        speed: Arc::new(Mutex::new(Speed::new(on_gpu, Instant::now(), 0, engine.focus_token().is_some()))),
         vault: vault.inner().clone(),
         app,
         busy: engine.busy.clone(),
@@ -1009,6 +1164,7 @@ pub fn vault_destroy(
     let password = Zeroizing::new(password);
     vault.held().check(&password)?;
     engine.stop();
+    engine.cancel_benchmark();
     // Nothing more is asked or sent, and a Send window that is open is answered "don't send".
     let _closing = ask.close();
     backup.held().forget();
@@ -1102,6 +1258,38 @@ pub fn vault_delete(vault: State<SharedVault>, backup: State<SharedBackup>, addr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_benchmark_requires_idle_foreground_and_detects_a_brief_focus_loss() {
+        let engine = Engine::default();
+        let mut b = engine.benchmark.held();
+        assert!(b.begin(true, engine.focus_token()).is_err());
+        engine.set_focus(false);
+        assert!(b.begin(false, engine.focus_token()).is_err());
+        engine.set_focus(true);
+        let start = b.begin(false, engine.focus_token()).unwrap();
+        assert!(b.begin(false, engine.focus_token()).is_err());
+        engine.set_focus(true);
+        assert!(b.check(start, engine.focus_token()).is_ok());
+        engine.set_focus(false);
+        engine.set_focus(true);
+        assert_eq!(b.check(start, engine.focus_token()).unwrap_err(), FOCUS_LOST);
+        b.cancel();
+        assert!(b.check(start, engine.focus_token()).unwrap_err().contains("cancelled"));
+    }
+
+    #[test]
+    fn sharing_contains_only_the_standalone_measurement() {
+        let score = Score {
+            card: "test".into(), driver: "test".into(), app: "0.4.2", choice: "reg128",
+            benchmark_version: gpu::BENCHMARK_VERSION, benchmark_rate: 158_000_000,
+        };
+        assert_eq!(json!(score), json!({"card":"test","driver":"test","app":"0.4.2","choice":"reg128",
+            "benchmark_version":1,"benchmark_rate":158_000_000}));
+        let mut b = Benchmark { result: Some(score), ..Default::default() };
+        b.cancel();
+        assert!(b.result.is_none());
+    }
 
     #[test]
     fn list_summary_waits_for_the_last_worker_and_counts_addresses() {

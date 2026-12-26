@@ -176,6 +176,9 @@ while hunting. The change applies between batches, and the app remembers your ch
 The app adjusts to the card and its current load. Both profiles use the same key generation
 and verification. Neither changes the card's clocks, voltage or power limits.
 If you switch during a timing comparison, the app starts the measurements again for both builds.
+Keep VanityVault in focus while it measures the GPU during the first hunt or a retune.
+If you switch windows, the hunt continues. Timing starts over when you return, even if the
+switch happened entirely within a single GPU batch.
 
 Which build of the key program is fastest depends on the card. NVIDIA's compiler can be held to 128
 registers a thread: measured, that is 26% faster on an RTX 2060 SUPER and 4% on an RTX 5080. So the
@@ -192,11 +195,18 @@ itself. Both builds are the same source, `kernel/grind.cl`; only the compiler op
   connection (`build_second` in `gpu.rs`, called first thing in `main.rs`).
 - **The Engine window** (the arrow on the Engine card) shows the processor, the card, its driver,
   both speeds and which build is in use, and can have the card timed again.
-- **Sharing the card's speed is a question, asked once.** If you say yes, the app sends the card's
-  name, its driver version, the app version, which build won and the measured speeds, so the website
-  can show honest expected speeds. No account, nothing about you, your vault or your keys, and the
-  server doesn't store the sender's address. Like every request, you see the exact message before
-  it goes. The server side is the `speed` call in `api/src/index.ts`.
+- **Benchmark GPU** in the Engine window runs a separate test when tuning is complete and no hunt
+  is active. Version 1 uses the selected GPU build on Maximum, an exact prefix and suffix of ten
+  lowercase z characters each and no hunt list. It warms up for five seconds, then counts complete
+  batches for at least 15 seconds and divides by actual elapsed time. Switching windows or
+  cancelling discards the run. No keys are saved. Your usual profile and hunt records stay intact.
+- **Sharing is optional.** The last benchmark is displayed separately from tuning and hunt speeds.
+  Only a fresh result can be shared. The Send window shows the exact payload before approval.
+  It contains the card, driver, app version, GPU build, benchmark version and measured keys per
+  second. No account is required. The existing `speed` endpoint stores versioned submissions in
+  `speed_benchmarks`. Older clients continue to write to `speeds`. Apply migration
+  `0005_speed_benchmarks.sql` before deploying the updated Worker. Publish results by benchmark
+  version, keeping legacy hunt speeds separate.
 
 - **When the driver fails in the middle of a hunt,** the hunt carries on with the processor while the
   app sets the card up again, with the same checks as at startup, and then moves back. After five

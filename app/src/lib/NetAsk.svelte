@@ -43,7 +43,7 @@
       case 'account/delete': return ['Delete your backup account', 'A proof of your VanityCloud password. The VanityCloud server then deletes the account and every box in it.'];
       case 'entries/put': return [`Back up ${plural(n('entries'))}`, 'Each key travels as a locked box. Your VanityCloud password or recovery key opens it on your PC.'];
       case 'entries/delete': return [`Remove ${plural(n('ids'))} from the backup`, 'Only the box IDs are sent. Your local keys stay on this PC.'];
-      case 'speed': return ["Share this card's speed", 'Your graphics card, its driver, the app version and the speeds measured on this PC. No account, and nothing about you, your vault or your keys.'];
+      case 'speed': return ['Share this benchmark', 'Only this fresh Maximum benchmark and its setup. No account, hunt history, vault data or keys.'];
       default: return ['A request to the VanityCloud server', 'The full request is below.'];
     }
   }
@@ -62,10 +62,9 @@
     card: 'The name your graphics card reports.',
     driver: "The version of the card's driver.",
     app: 'The VanityVault version that measured it.',
-    choice: 'Which of the two builds of the key program your card runs fastest.',
-    stock_rate: 'Keys per second with the standard build.',
-    alt_rate: 'Keys per second with the second build (0 if your card has only one).',
-    best_rate: 'The best speed your card has held for 30 seconds.',
+    choice: 'The GPU build used for this test.',
+    benchmark_version: 'The test method. Version 1 uses Maximum, a fixed pattern and no hunt list.',
+    benchmark_rate: 'Average keys per second over 15 seconds after 5 seconds of warmup.',
   };
 
   function answer(ok: boolean) {
@@ -159,7 +158,7 @@ Authorization: Bearer (your session pass, hidden){/if}
   }
   .ask {
     width: min(740px, 100%);
-    max-height: calc(100vh - 56px);
+    max-height: calc(100vh - 100px);
     display: flex;
     flex-direction: column;
     padding: 24px 28px;
