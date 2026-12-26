@@ -107,10 +107,12 @@ impl Words {
         let mut words: Vec<Word> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for token in text.split(|c: char| c.is_whitespace() || c == ',' || c == ';').filter(|t| !t.is_empty()) {
-            let shown: String = token.chars().take(16).collect();
-            let bytes = pattern::check(token, any_case).map_err(|e| format!("Hunt list, \"{shown}\": {e}"))?;
+            let bytes = pattern::check(token, any_case).map_err(|e| {
+                let shown: String = token.chars().take(16).collect();
+                format!("Hunt list, \"{shown}\": {e}")
+            })?;
             if bytes.len() < MIN_LEN {
-                return Err(format!("Hunt list, \"{shown}\": words need at least {MIN_LEN} characters."));
+                return Err(format!("Hunt list, \"{token}\": words need at least {MIN_LEN} characters."));
             }
             let key: Vec<u32> = bytes.iter().map(|&c| code(c, any_case)).collect();
             if seen.insert(key) {
@@ -153,6 +155,10 @@ impl Words {
     /// How many finds to expect within the first `tries` keys: for every word and end still
     /// looked for, the chance that it has turned up by then, added together.
     pub fn soon(&self, tries: f64) -> f64 {
+        // hunt_start requests a zero-length forecast. Avoid recalculating every word's odds.
+        if tries == 0.0 {
+            return 0.0;
+        }
         let by_then = |start: &[u8], end: &[u8]| {
             1.0 - (-tries / Pattern { start: start.to_vec(), end: end.to_vec(), any_case: self.any_case }.mean_tries()).exp()
         };
@@ -213,9 +219,10 @@ impl Words {
         for c in 0..128u8 {
             data[c as usize] = code(c, self.any_case);
         }
-        let codes = |w: &Word| w.text.iter().map(|&c| code(c, self.any_case)).collect::<Vec<_>>();
-        let mut starts: Vec<[u32; 4]> = self.words.iter().filter(|w| w.start).map(|w| entry(codes(w).into_iter())).collect();
-        let mut ends: Vec<[u32; 4]> = self.words.iter().filter(|w| w.end).map(|w| entry(codes(w).into_iter().rev())).collect();
+        // The validated words are ASCII. Reuse the table above without allocating per word.
+        let digit = |&c: &u8| data[c as usize];
+        let mut starts: Vec<[u32; 4]> = self.words.iter().filter(|w| w.start).map(|w| entry(w.text.iter().map(digit))).collect();
+        let mut ends: Vec<[u32; 4]> = self.words.iter().filter(|w| w.end).map(|w| entry(w.text.iter().rev().map(digit))).collect();
         for (list, bits) in [(&mut starts, START_BITS), (&mut ends, END_BITS)] {
             // By three-character code; within one code the words under five characters first,
             // then the rest in the order of their fourth and fifth characters.
@@ -430,6 +437,18 @@ mod tests {
                 finds += fresh as u32;
             }
             assert!(hits > 100 && hits == finds, "{hits}");
+        }
+    }
+
+    #[test]
+    fn zero_forecast_keeps_the_remaining_odds_for_the_next_estimate() {
+        for any_case in [false, true] {
+            let mut words = Words::parse("abc xyz", any_case).unwrap();
+            assert!(words.take(b"abc123xyz").unwrap().fresh);
+            let before = words.mean_tries();
+            assert_eq!(words.soon(0.0), 0.0);
+            assert_eq!(words.mean_tries(), before);
+            assert_eq!(words.soon(1e12), 2.0);
         }
     }
 
