@@ -11,7 +11,8 @@
 //! through `Packed::hit`, and the graphics card gets the same table and does the same steps in
 //! `kernel/grind.cl`. `Words::take` then confirms each find by plain comparison.
 
-use crate::pattern::{self, Pattern};
+use crate::pattern;
+use std::collections::HashMap;
 
 pub const MIN_LEN: usize = 3;
 pub const MAX_WORDS: usize = 5000;
@@ -25,11 +26,31 @@ const CODE: u32 = 0x3FFFF;
 /// The table's full size, which is how big the graphics card's copy is.
 pub const PACKED_LEN: usize = ENTRIES + 4 * 2 * MAX_WORDS;
 
+// Validated words are ASCII and cannot contain a zero. Padding keeps keys of
+// different lengths distinct, including words that differ by a trailing '1'.
+type Spelling = [u8; pattern::MAX_LEN];
+
+fn spelling(bytes: &[u8], any_case: bool) -> Spelling {
+    let mut key = [0; pattern::MAX_LEN];
+    key[..bytes.len()].copy_from_slice(bytes);
+    if any_case {
+        key.make_ascii_lowercase();
+    }
+    key
+}
+
 struct Word {
-    text: Vec<u8>,
+    text: Spelling,
+    len: u8,
     /// Still looked for at the start / at the end.
     start: bool,
     end: bool,
+}
+
+impl Word {
+    fn text(&self) -> &[u8] {
+        &self.text[..self.len as usize]
+    }
 }
 
 /// The words of one length still looked for at one end: how many, and their chances per key added
@@ -44,6 +65,8 @@ struct Odds {
 pub struct Words {
     any_case: bool,
     words: Vec<Word>,
+    // Keep the deduplication index for hit confirmation, independent of the GPU table.
+    by_text: HashMap<Spelling, usize>,
     /// By word length: for the start, and for the end.
     odds: Vec<[Odds; 2]>,
 }
@@ -95,17 +118,24 @@ fn mask(k: u32) -> u32 {
     }
 }
 
-/// The chance that one key's address has this word at this side.
-fn chance(text: &[u8], side: Side, any_case: bool) -> f64 {
-    let (start, end) = if side == Side::Start { (text.to_vec(), Vec::new()) } else { (Vec::new(), text.to_vec()) };
-    1.0 / Pattern { start, end, any_case }.mean_tries()
+/// The expected wait for a word at one end.
+fn wait(text: &[u8], side: Side, any_case: bool) -> f64 {
+    match side {
+        Side::Start => pattern::mean_tries_for(text, &[], any_case),
+        Side::End => pattern::mean_tries_for(&[], text, any_case),
+    }
 }
 
 impl Words {
     /// Words separated by spaces, commas or new lines.
     pub fn parse(text: &str, any_case: bool) -> Result<Self, String> {
-        let mut words: Vec<Word> = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+        Self::parse_with_forecast(text, any_case, 0.0).map(|(words, _)| words)
+    }
+
+    /// Preview and startup need the same odds. Count early finds while those odds are in hand.
+    pub fn parse_with_forecast(text: &str, any_case: bool, tries: f64) -> Result<(Self, f64), String> {
+        let mut words = Vec::new();
+        let mut by_text = HashMap::new();
         for token in text.split(|c: char| c.is_whitespace() || c == ',' || c == ';').filter(|t| !t.is_empty()) {
             let bytes = pattern::check(token, any_case).map_err(|e| {
                 let shown: String = token.chars().take(16).collect();
@@ -114,23 +144,19 @@ impl Words {
             if bytes.len() < MIN_LEN {
                 return Err(format!("Hunt list, \"{token}\": words need at least {MIN_LEN} characters."));
             }
-            let key: Vec<u32> = bytes.iter().map(|&c| code(c, any_case)).collect();
-            if seen.insert(key) {
-                words.push(Word { text: bytes, start: true, end: true });
+            let key = spelling(bytes, any_case);
+            if let std::collections::hash_map::Entry::Vacant(slot) = by_text.entry(key) {
+                slot.insert(words.len());
+                words.push(Word { text: spelling(bytes, false), len: bytes.len() as u8, start: true, end: true });
             }
         }
         if words.len() > MAX_WORDS {
             return Err(format!("The hunt list can hold {MAX_WORDS} words; this one has {}.", words.len()));
         }
-        let mut odds = vec![[Odds::default(); 2]; pattern::MAX_LEN + 1];
-        for w in &words {
-            for side in [Side::Start, Side::End] {
-                let o = &mut odds[w.text.len()][side as usize];
-                o.words += 1;
-                o.chance += chance(&w.text, side, any_case);
-            }
-        }
-        Ok(Self { any_case, words, odds })
+        let mut list = Self { any_case, words, by_text, odds: Vec::new() };
+        let (odds, forecast) = list.totals(tries);
+        list.odds = odds;
+        Ok((list, forecast))
     }
 
     pub fn len(&self) -> usize {
@@ -139,7 +165,7 @@ impl Words {
 
     /// True when every word has been found at both ends.
     pub fn done(&self) -> bool {
-        self.words.iter().all(|w| !w.start && !w.end)
+        self.odds.iter().flatten().all(|o| o.words == 0)
     }
 
     /// Average number of keys between finds, for the words still being looked for.
@@ -152,50 +178,59 @@ impl Words {
         }
     }
 
-    /// How many finds to expect within the first `tries` keys: for every word and end still
-    /// looked for, the chance that it has turned up by then, added together.
-    pub fn soon(&self, tries: f64) -> f64 {
-        // hunt_start requests a zero-length forecast. Avoid recalculating every word's odds.
-        if tries == 0.0 {
-            return 0.0;
+    /// Keep the same summation order for fractional forecasts, adding both ends of each word first.
+    fn totals(&self, tries: f64) -> (Vec<[Odds; 2]>, f64) {
+        let mut odds = vec![[Odds::default(); 2]; pattern::MAX_LEN + 1];
+        let mut forecast = 0.0;
+        for w in &self.words {
+            let mut early = 0.0;
+            for (side, active) in [(Side::Start, w.start), (Side::End, w.end)] {
+                if active {
+                    let mean = wait(w.text(), side, self.any_case);
+                    let o = &mut odds[w.len as usize][side as usize];
+                    o.words += 1;
+                    o.chance += 1.0 / mean;
+                    if tries != 0.0 {
+                        early += 1.0 - (-tries / mean).exp();
+                    }
+                }
+            }
+            forecast += early;
         }
-        let by_then = |start: &[u8], end: &[u8]| {
-            1.0 - (-tries / Pattern { start: start.to_vec(), end: end.to_vec(), any_case: self.any_case }.mean_tries()).exp()
-        };
-        self.words.iter().map(|w| if w.start { by_then(&w.text, &[]) } else { 0.0 } + if w.end { by_then(&[], &w.text) } else { 0.0 }).sum()
+        (odds, forecast)
     }
 
-    /// Checks an address against every word by plain comparison and ticks off what it found.
-    /// None means it fits no word at all.
+    /// Check every possible prefix and suffix length against the original words. Keep
+    /// completed words in the index so a repeated hit within one batch is still recognized.
     pub fn take(&mut self, addr: &[u8]) -> Option<Taken> {
         let mut t = Taken { start_len: 0, end_len: 0, fresh: false, done: Vec::new() };
         let mut any = false;
-        let same = |a: &[u8], b: &[u8]| if self.any_case { a.eq_ignore_ascii_case(b) } else { a == b };
-        for (i, w) in self.words.iter_mut().enumerate() {
-            let n = w.text.len();
-            if addr.len() < n {
-                continue;
-            }
-            if same(&addr[..n], &w.text) {
-                any = true;
-                t.start_len = t.start_len.max(n);
-                if std::mem::take(&mut w.start) {
-                    t.done.push((i, Side::Start));
+        for n in MIN_LEN..=addr.len().min(pattern::MAX_LEN) {
+            for (side, part) in [(Side::Start, &addr[..n]), (Side::End, &addr[addr.len() - n..])] {
+                let Some(&i) = self.by_text.get(&spelling(part, self.any_case)) else { continue };
+                let w = &mut self.words[i];
+                let same = if self.any_case { part.eq_ignore_ascii_case(w.text()) } else { part == w.text() };
+                if !same {
+                    continue;
                 }
-            }
-            if same(&addr[addr.len() - n..], &w.text) {
                 any = true;
-                t.end_len = t.end_len.max(n);
-                if std::mem::take(&mut w.end) {
-                    t.done.push((i, Side::End));
+                let (length, active) = match side {
+                    Side::Start => (&mut t.start_len, &mut w.start),
+                    Side::End => (&mut t.end_len, &mut w.end),
+                };
+                *length = n;
+                if std::mem::take(active) {
+                    t.done.push((i, side));
                 }
             }
         }
+        // Preserve input order for the floating-point updates and GPU table patches.
+        t.done.sort_unstable_by_key(|&(i, side)| (i, side as usize));
         for &(i, side) in &t.done {
-            let text = &self.words[i].text;
+            let text = self.words[i].text();
             let o = &mut self.odds[text.len()][side as usize];
             o.words -= 1;
-            o.chance = (o.chance - chance(text, side, self.any_case)).max(0.0);
+            o.chance = (o.chance - 1.0 / wait(text, side, self.any_case)).max(0.0);
         }
         t.fresh = !t.done.is_empty();
         any.then_some(t)
@@ -206,7 +241,7 @@ impl Words {
     /// whole list again: that matters when it is a million words long.
     pub fn strike(&self, taken: &Taken, table: &mut Packed) -> Vec<usize> {
         let place = |&(i, side): &(usize, Side)| {
-            let codes: Vec<u32> = self.words[i].text.iter().map(|&c| code(c, self.any_case)).collect();
+            let codes: Vec<u32> = self.words[i].text().iter().map(|&c| code(c, self.any_case)).collect();
             let e = if side == Side::Start { entry(codes.into_iter()) } else { entry(codes.into_iter().rev()) };
             table.blank(side, e)
         };
@@ -221,8 +256,8 @@ impl Words {
         }
         // The validated words are ASCII. Reuse the table above without allocating per word.
         let digit = |&c: &u8| data[c as usize];
-        let mut starts: Vec<[u32; 4]> = self.words.iter().filter(|w| w.start).map(|w| entry(w.text.iter().map(digit))).collect();
-        let mut ends: Vec<[u32; 4]> = self.words.iter().filter(|w| w.end).map(|w| entry(w.text.iter().rev().map(digit))).collect();
+        let mut starts: Vec<[u32; 4]> = self.words.iter().filter(|w| w.start).map(|w| entry(w.text().iter().map(digit))).collect();
+        let mut ends: Vec<[u32; 4]> = self.words.iter().filter(|w| w.end).map(|w| entry(w.text().iter().rev().map(digit))).collect();
         for (list, bits) in [(&mut starts, START_BITS), (&mut ends, END_BITS)] {
             // By three-character code; within one code the words under five characters first,
             // then the rest in the order of their fourth and fifth characters.
@@ -393,6 +428,63 @@ mod tests {
     }
 
     #[test]
+    fn indexed_hits_keep_input_order_and_recognize_completed_words() {
+        // Case aliases and trailing '1' must work together. The longer prefix was entered first.
+        let mut words = Words::parse("OIL1\u{2003}OiL,oiL", true).unwrap();
+        assert_eq!(words.len(), 2);
+        assert_eq!(words.words[1].text(), b"OiL");
+        let mut table = words.pack();
+        let addr = b"oiL1XXXXXXXXXXXXXXXXXXoiL";
+        assert!(table.hit(addr));
+        let first = words.take(addr).unwrap();
+        assert_eq!((first.start_len, first.end_len), (4, 3));
+        assert_eq!(first.done, [(0, Side::Start), (1, Side::Start), (1, Side::End)]);
+        assert_eq!(words.strike(&first, &mut table).len(), 3);
+        assert!(!table.hit(addr));
+        let repeated = words.take(addr).unwrap();
+        assert_eq!((repeated.start_len, repeated.end_len, repeated.fresh), (4, 3, false));
+        assert!(words.strike(&repeated, &mut table).is_empty());
+        assert!(!words.done());
+        let last = words.take(b"XXXXXXXXXXXXXXoiL1").unwrap();
+        assert_eq!(last.done, [(0, Side::End)]);
+        assert!(words.done());
+        assert_eq!(words.mean_tries(), 0.0);
+    }
+
+    #[test]
+    fn indexed_hits_agree_with_a_plain_scan_for_contained_words() {
+        let input = "abcde1 abcde abcd abc bcde1 cde1 de1 AbCdE xYz XYZ";
+        for any_case in [false, true] {
+            let mut words = Words::parse(input, any_case).unwrap();
+            let mut active = vec![[true; 2]; words.len()];
+            for addr in ["", "ab", "abc", "abcde1", "abcde1", "abcde", "ABCDE1", "xYzXXXXXYZ", "xyZ", "111", "1abC"] {
+                let addr = addr.as_bytes();
+                let mut lengths = [0, 0];
+                let mut done = Vec::new();
+                for (i, w) in words.words.iter().enumerate() {
+                    let n = w.text().len();
+                    if addr.len() < n { continue; }
+                    for (side, part) in [(Side::Start, &addr[..n]), (Side::End, &addr[addr.len() - n..])] {
+                        if part == w.text() || (any_case && part.eq_ignore_ascii_case(w.text())) {
+                            lengths[side as usize] = lengths[side as usize].max(n);
+                            if std::mem::take(&mut active[i][side as usize]) {
+                                done.push((i, side));
+                            }
+                        }
+                    }
+                }
+                let taken = words.take(addr);
+                assert_eq!(taken.is_some(), lengths != [0, 0]);
+                if let Some(t) = taken {
+                    assert_eq!([t.start_len, t.end_len], lengths);
+                    assert_eq!(t.fresh, !done.is_empty());
+                    assert_eq!(t.done, done);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn mean_tries_adds_up_the_chances() {
         let w = Words::parse("ted", false).unwrap();
         let (s, e) = (999.3 * 58.0 * 58.0, 58f64.powi(3));
@@ -446,9 +538,9 @@ mod tests {
             let mut words = Words::parse("abc xyz", any_case).unwrap();
             assert!(words.take(b"abc123xyz").unwrap().fresh);
             let before = words.mean_tries();
-            assert_eq!(words.soon(0.0), 0.0);
+            assert_eq!(words.totals(0.0).1, 0.0);
             assert_eq!(words.mean_tries(), before);
-            assert_eq!(words.soon(1e12), 2.0);
+            assert_eq!(words.totals(1e12).1, 2.0);
         }
     }
 
@@ -456,14 +548,14 @@ mod tests {
     fn soon_counts_the_finds_that_come_early() {
         // Three-letter words turn up at both ends almost at once; ten-letter words never do.
         let short = Words::parse("abc def ghj kmn", false).unwrap();
-        assert!((short.soon(1e12) - 8.0).abs() < 1e-6);
+        assert!((short.totals(1e12).1 - 8.0).abs() < 1e-6);
         let long = Words::parse("abcdefghjk mnpqrstuvw", false).unwrap();
-        assert!(long.soon(1e9) < 1e-6);
+        assert!(long.totals(1e9).1 < 1e-6);
         // Halfway: after as many tries as an end takes on average, 63% of ends are found.
         let one = Words::parse("abcd", false).unwrap();
         let end = 58f64.powi(4);
-        assert!(one.soon(end) > 0.63 && one.soon(end) < 0.75);
-        assert_eq!(one.soon(0.0), 0.0);
+        assert!(one.totals(end).1 > 0.63 && one.totals(end).1 < 0.75);
+        assert_eq!(one.totals(0.0).1, 0.0);
     }
 
     /// A table with words struck out one by one must answer like a table packed afresh, for every

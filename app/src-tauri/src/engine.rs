@@ -64,8 +64,7 @@ pub struct Estimate {
 }
 
 /// The main pattern and the hunt list as typed. At least one of them must be there.
-fn plan(start: &str, end: &str, any_case: bool, list: &str) -> Result<(Option<Pattern>, Option<Words>), String> {
-    let words = Words::parse(list, any_case)?;
+fn plan(start: &str, end: &str, any_case: bool, words: Words) -> Result<(Option<Pattern>, Option<Words>), String> {
     let words = (words.len() > 0).then_some(words);
     if start.is_empty() && end.is_empty() && words.is_some() {
         return Ok((None, words));
@@ -73,12 +72,12 @@ fn plan(start: &str, end: &str, any_case: bool, list: &str) -> Result<(Option<Pa
     Ok((Some(Pattern::parse(start, end, any_case)?), words))
 }
 
-fn estimate(pat: &Option<Pattern>, words: &Option<Words>, soon_tries: f64) -> Estimate {
+fn estimate(pat: &Option<Pattern>, words: &Option<Words>, soon: f64) -> Estimate {
     Estimate {
         mean: pat.as_ref().map_or(0.0, Pattern::mean_tries),
         words: words.as_ref().map_or(0, Words::len),
         list_mean: words.as_ref().map_or(0.0, Words::mean_tries),
-        soon: words.as_ref().map_or(0.0, |w| w.soon(soon_tries)),
+        soon,
     }
 }
 
@@ -820,8 +819,9 @@ pub fn engine_share(app: AppHandle, engine: State<Engine>, backup: State<SharedB
 /// Off the window's thread: a long hunt list takes a moment to add up.
 #[tauri::command(async)]
 pub fn hunt_estimate(start: String, end: String, any_case: bool, list: String, soon_tries: f64) -> Result<Estimate, String> {
-    let (pat, words) = plan(&start, &end, any_case, &list)?;
-    Ok(estimate(&pat, &words, soon_tries))
+    let (words, soon) = Words::parse_with_forecast(&list, any_case, soon_tries)?;
+    let (pat, words) = plan(&start, &end, any_case, words)?;
+    Ok(estimate(&pat, &words, soon))
 }
 
 /// `hunt`: the window's own number for this hunt. Everything the hunt reports carries it, so the
@@ -838,7 +838,7 @@ pub fn hunt_start(
     any_case: bool,
     list: String,
 ) -> Result<Estimate, String> {
-    let (pat, words) = plan(&start, &end, any_case, &list)?;
+    let (pat, words) = plan(&start, &end, any_case, Words::parse(&list, any_case)?)?;
     let numbers = estimate(&pat, &words, 0.0);
     let run = Arc::new(AtomicBool::new(true));
     {
@@ -1168,6 +1168,7 @@ mod tests {
 
     #[test]
     fn a_plan_needs_a_pattern_or_a_list() {
+        let plan = |s, e, any, list| super::plan(s, e, any, Words::parse(list, any)?);
         assert!(plan("", "", false, "").is_err());
         assert!(plan("", "", false, "ab").is_err());
         let (pat, words) = plan("", "", false, "moon ted").unwrap();
@@ -1177,6 +1178,18 @@ mod tests {
         let (pat, words) = plan("te", "", true, " ").unwrap();
         let e = estimate(&pat, &words, 0.0);
         assert!(e.mean > 0.0 && e.words == 0 && e.list_mean == 0.0);
+    }
+
+    #[test]
+    fn preview_counts_unique_words_and_keeps_the_main_estimate_separate() {
+        let preview = hunt_estimate("ted".into(), "".into(), true, "abc ABC xyz".into(), 1e12).unwrap();
+        assert_eq!(preview.words, 2);
+        assert_eq!(preview.soon, 4.0);
+        assert_eq!(preview.mean, Pattern::parse("ted", "", true).unwrap().mean_tries());
+        assert_eq!(preview.list_mean, Words::parse("abc xyz", true).unwrap().mean_tries());
+        let empty = hunt_estimate("ted".into(), "".into(), true, "".into(), 1e12).unwrap();
+        assert_eq!(empty.soon, 0.0);
+        assert_eq!(empty.mean, preview.mean);
     }
 }
 

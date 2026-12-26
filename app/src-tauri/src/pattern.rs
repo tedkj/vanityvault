@@ -19,32 +19,52 @@ pub struct Pattern {
     pub any_case: bool,
 }
 
-pub(crate) fn index(c: u8) -> Option<usize> {
-    ALPHABET.iter().position(|&a| a == c)
+// A byte can stand for at most two digits. Build both lookup tables once at compile time.
+#[derive(Clone, Copy)]
+struct Digits {
+    values: [u8; 2],
+    len: u8,
 }
 
-/// The base58 characters that count as a match for `c`.
-fn variants(c: u8, any_case: bool) -> Vec<u8> {
-    if any_case && c.is_ascii_alphabetic() {
-        let mut v: Vec<u8> = [c.to_ascii_lowercase(), c.to_ascii_uppercase()]
-            .into_iter()
-            .filter(|&x| index(x).is_some())
-            .collect();
-        v.dedup();
-        v
-    } else if index(c).is_some() {
-        vec![c]
-    } else {
-        Vec::new()
+static EXACT_DIGITS: [Digits; 256] = {
+    let mut table = [Digits { values: [0; 2], len: 0 }; 256];
+    let mut i = 0;
+    while i < ALPHABET.len() {
+        table[ALPHABET[i] as usize] = Digits { values: [i as u8, 0], len: 1 };
+        i += 1;
     }
+    table
+};
+
+static FOLDED_DIGITS: [Digits; 256] = {
+    let mut table = EXACT_DIGITS;
+    let mut c = b'a';
+    while c <= b'z' {
+        let upper = c.to_ascii_uppercase();
+        let lower_digit = EXACT_DIGITS[c as usize];
+        let upper_digit = EXACT_DIGITS[upper as usize];
+        // Keep lowercase first so the estimate adds probabilities in the same order.
+        let both = Digits { values: [lower_digit.values[0], upper_digit.values[0]], len: 2 };
+        let valid = if lower_digit.len == 0 { upper_digit } else if upper_digit.len == 0 { lower_digit } else { both };
+        table[c as usize] = valid;
+        table[upper as usize] = valid;
+        c += 1;
+    }
+    table
+};
+
+pub(crate) fn index(c: u8) -> Option<usize> {
+    let entry = EXACT_DIGITS[c as usize];
+    (entry.len != 0).then_some(entry.values[0] as usize)
 }
 
-pub(crate) fn check(text: &str, any_case: bool) -> Result<Vec<u8>, String> {
-    if text.chars().count() > MAX_LEN {
+pub(crate) fn check(text: &str, any_case: bool) -> Result<&[u8], String> {
+    if text.len() > MAX_LEN && text.chars().count() > MAX_LEN {
         return Err(format!("Keep each part to {MAX_LEN} characters or fewer."));
     }
+    let table = if any_case { &FOLDED_DIGITS } else { &EXACT_DIGITS };
     for ch in text.chars() {
-        let ok = ch.is_ascii() && !variants(ch as u8, any_case).is_empty();
+        let ok = ch.is_ascii() && table[ch as usize].len != 0;
         if !ok {
             return Err(match ch {
                 '0' | 'O' | 'I' | 'l' => {
@@ -54,7 +74,7 @@ pub(crate) fn check(text: &str, any_case: bool) -> Result<Vec<u8>, String> {
             });
         }
     }
-    Ok(text.as_bytes().to_vec())
+    Ok(text.as_bytes())
 }
 
 impl Pattern {
@@ -62,7 +82,7 @@ impl Pattern {
         if start.is_empty() && end.is_empty() {
             return Err("Type at least one character.".into());
         }
-        Ok(Self { start: check(start, any_case)?, end: check(end, any_case)?, any_case })
+        Ok(Self { start: check(start, any_case)?.to_vec(), end: check(end, any_case)?.to_vec(), any_case })
     }
 
     pub fn matches(&self, addr: &[u8]) -> bool {
@@ -80,43 +100,55 @@ impl Pattern {
 
     /// Average number of keys to try before one matches.
     pub fn mean_tries(&self) -> f64 {
-        // Every spelling the start can match (one, or several with "any case"), each counted
-        // exactly: for as many characters as stay within EXACT spellings. That is every
-        // character without "any case", and all the leading '1's and the first few letters
-        // with it. Past those, where a character sits no longer matters and it counts as one
-        // in 58, so a long hunt list in any case costs a few sums a word, not thousands.
-        let choices: Vec<Vec<usize>> = self.start.iter().map(|&c| variants(c, self.any_case).into_iter().filter_map(index).collect()).collect();
+        mean_tries_for(&self.start, &self.end, self.any_case)
+    }
+}
+
+/// The same estimate for validated parts borrowed from a hunt list.
+pub(crate) fn mean_tries_for(start: &[u8], end: &[u8], any_case: bool) -> f64 {
+    let mut digits = [0usize; MAX_LEN];
+    let table = if any_case { &FOLDED_DIGITS } else { &EXACT_DIGITS };
+    let mut p = if !any_case {
+        for (i, &c) in start.iter().enumerate() {
+            let Some(digit) = index(c) else { return f64::INFINITY };
+            digits[i] = digit;
+        }
+        p_start(&digits[..start.len()])
+    } else {
+        // Count spellings exactly through all leading '1's and as many following
+        // characters as fit within EXACT. Each remaining position counts independently.
         let (mut exact, mut spellings) = (0, 1);
-        while exact < choices.len() && spellings * choices[exact].len() <= EXACT {
-            spellings *= choices[exact].len();
+        for &c in start {
+            let count = table[c as usize].len as usize;
+            if spellings * count > EXACT {
+                break;
+            }
+            spellings *= count;
             exact += 1;
         }
-        let mut p = p_spellings(&choices[..exact], &mut Vec::with_capacity(exact));
-        for here in &choices[exact..] {
-            p *= here.len() as f64 / 58.0;
+        let mut p = p_spellings(&start[..exact], &mut digits[..exact], 0);
+        for &c in &start[exact..] {
+            p *= table[c as usize].len as f64 / 58.0;
         }
-        for &c in &self.end {
-            p *= variants(c, self.any_case).len() as f64 / 58.0;
-        }
-        if p > 0.0 {
-            1.0 / p
-        } else {
-            f64::INFINITY
-        }
+        p
+    };
+    for &c in end {
+        p *= table[c as usize].len as f64 / 58.0;
     }
+    if p > 0.0 { 1.0 / p } else { f64::INFINITY }
 }
 
 /// The most spellings of a start that are counted one by one (`mean_tries`).
 const EXACT: usize = 16;
 
-/// The chances of every spelling added up: `choices[i]` are the base58 digits allowed at place i.
-fn p_spellings(choices: &[Vec<usize>], digits: &mut Vec<usize>) -> f64 {
-    let Some(here) = choices.get(digits.len()) else { return p_start(digits) };
+/// Add up all spellings using a single scratch buffer for the current prefix.
+fn p_spellings(start: &[u8], digits: &mut [usize], i: usize) -> f64 {
+    let Some(&c) = start.get(i) else { return p_start(digits) };
+    let here = FOLDED_DIGITS[c as usize];
     let mut total = 0.0;
-    for &d in here {
-        digits.push(d);
-        total += p_spellings(choices, digits);
-        digits.pop();
+    for &d in &here.values[..here.len as usize] {
+        digits[i] = d as usize;
+        total += p_spellings(start, digits, i + 1);
     }
     total
 }
@@ -163,6 +195,57 @@ fn p_first(c: u8) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn digit_tables_match_the_alphabet_in_spelling_order() {
+        for c in 0..=u8::MAX {
+            let find = |x| ALPHABET.iter().position(|&a| a == x);
+            assert_eq!(index(c), find(c));
+            let mut expected: Vec<_> = [c.to_ascii_lowercase(), c.to_ascii_uppercase()]
+                .into_iter().filter_map(find).map(|i| i as u8).collect();
+            expected.dedup();
+            let here = FOLDED_DIGITS[c as usize];
+            assert_eq!(&here.values[..here.len as usize], expected.as_slice(), "byte {c}");
+        }
+    }
+
+    #[test]
+    fn validation_borrows_original_spelling_and_counts_characters() {
+        let token = String::from("OlI1");
+        assert!(std::ptr::eq(check(&token, true).unwrap(), token.as_bytes()));
+        assert!(check(&token, false).is_err());
+        // The length error takes priority only when there are too many characters.
+        let mut text = "é".repeat(MAX_LEN);
+        assert!(check(&text, true).unwrap_err().starts_with("\"é\""));
+        text.push('a');
+        assert_eq!(check(&text, true).unwrap_err(), format!("Keep each part to {MAX_LEN} characters or fewer."));
+    }
+
+    #[test]
+    fn folded_estimate_keeps_single_spellings_before_the_cutoff() {
+        // J, a, b and c fill the 16-spelling budget. I and 1 still fit, d does not.
+        let mut total = 0.0;
+        for j in [b'j', b'J'] {
+            let mut a_sum = 0.0;
+            for a in [b'a', b'A'] {
+                let mut b_sum = 0.0;
+                for b in [b'b', b'B'] {
+                    let mut c_sum = 0.0;
+                    for c in [b'c', b'C'] {
+                        let digits = [b'1', b'1', j, a, b, c, b'i', b'1'].map(|x| index(x).unwrap());
+                        c_sum += p_start(&digits);
+                    }
+                    b_sum += c_sum;
+                }
+                a_sum += b_sum;
+            }
+            total += a_sum;
+        }
+        for count in [2.0, 1.0, 1.0, 2.0] { // d, then the suffix O1T
+            total *= count / 58.0;
+        }
+        assert_eq!(mean_tries_for(b"11JabcI1d", b"O1T", true).to_bits(), (1.0 / total).to_bits());
+    }
 
     #[test]
     fn rejects_the_four_missing_characters() {
