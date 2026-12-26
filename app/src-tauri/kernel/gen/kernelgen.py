@@ -1,8 +1,7 @@
 """Generates the OpenCL kernel source for the Solana vanity grinder.
 
-Everything numeric - SHA-512 constants, ed25519 curve constants, the
-precomputed 2^i*B niels table, the field-multiply coefficient pattern -
-is computed by ed25519_ref.py and injected as text, never transcribed by hand.
+The reference module supplies the SHA-512 and Ed25519 constants and the Base58
+alphabet. This generator derives the field arithmetic and Base58 coefficients.
 """
 
 import ed25519_ref as ref
@@ -280,9 +279,54 @@ __constant uchar B58_ALPHA[58] = "{ref.B58_ALPHABET}";
 
 
 # ---------------------------------------------------------------------------
-# Static kernel body
+# Public address formatting
 # ---------------------------------------------------------------------------
 
+def gen_b58enc():
+    """Convert a 32-byte public key to Base58 in groups of five digits."""
+    radix = 58**5
+    out = ["static int b58enc(const uchar pub[32], uchar addr[44]) {"]
+    # Eight big-endian words, numbered from the least significant word.
+    for j in range(8):
+        k = 28 - 4*j
+        out.append(f"  uint x{j} = ((uint)pub[{k}]<<24) | ((uint)pub[{k+1}]<<16) | "
+                   f"((uint)pub[{k+2}]<<8) | (uint)pub[{k+3}];")
+
+    # Each coefficient is digit i of 2^(32*j) in this radix. Accumulate the
+    # products plus the previous carry, bounding every sum for OpenCL ulong.
+    bound = 0
+    for i in range(9):
+        coeff = [(2**(32*j) // radix**i) % radix for j in range(8)]
+        bound += (2**32 - 1) * sum(coeff)
+        assert bound < 2**64
+        terms = [f"(ulong)x{j} * {c}UL" for j, c in enumerate(coeff) if c]
+        if i:
+            terms.append(f"c{i}")
+        out.append(f"  ulong s{i} = " + " + ".join(terms) + ";")
+        if i < 8:
+            out.append(f"  ulong c{i+1} = s{i} / {radix}UL;")
+            out.append(f"  uint d{i} = (uint)(s{i} - c{i+1} * {radix}UL);")
+            bound //= radix
+        else:
+            assert bound < 58**4
+            out.append("  uint d8 = (uint)s8;")
+
+    out.append("  uchar text[44];")
+    for j in range(44):
+        out.append(f"  text[{43-j}] = B58_ALPHA[(d{j//5} / {58**(j%5)}u) % 58u];")
+
+    # Drop padding except for one '1' per leading zero byte. The 44 digits
+    # always contain at least z padding positions, even for all zero bytes.
+    assert all(256**(32-z) <= 58**(44-z) for z in range(33))
+    out.extend(["  int z=0; while (z<32 && pub[z]==0) z++;",
+                "  int skip=0; while (skip<44 && text[skip]=='1') skip++;",
+                "  skip-=z; int size=44-skip;",
+                "  for (int j=0; j<size; j++) addr[j]=text[skip+j];",
+                "  return size;", "}"])
+    return "\n".join(out)
+
+
+# Static kernel body with the generated encoder inserted below.
 KERNEL_BODY = r"""
 /* ------------------------------ SHA-512 (one 128-byte block: 32-byte msg) */
 
@@ -486,28 +530,7 @@ static void pubkeys_batch(const uchar seeds[K][32], uchar pubs[K][32],
 
 /* ------------------------------ base58 */
 
-static int b58enc(const uchar pub[32], uchar addr[44]) {
-  uchar digits[45];
-  int ndig = 0;
-  for (int i = 0; i < 32; i++) {
-    uint carry = pub[i];
-    for (int k = 0; k < ndig; k++) {
-      carry += (uint)digits[k] << 8;
-      digits[k] = (uchar)(carry % 58);
-      carry /= 58;
-    }
-    while (carry) {
-      digits[ndig++] = (uchar)(carry % 58);
-      carry /= 58;
-    }
-  }
-  int zeros = 0;
-  while (zeros < 32 && pub[zeros] == 0) zeros++;
-  int len = zeros + ndig;
-  for (int i = 0; i < zeros; i++) addr[i] = '1';
-  for (int i = 0; i < ndig; i++) addr[zeros + i] = B58_ALPHA[digits[ndig - 1 - i]];
-  return len;
-}
+""" + gen_b58enc() + r"""
 
 /* ------------------------------ pattern match (patterns uploaded at runtime,
    so the kernel source is pattern-independent -> compiles once, cache reused).

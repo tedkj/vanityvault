@@ -599,26 +599,90 @@ static void pubkeys_batch(const uchar seeds[K][32], uchar pubs[K][32],
 /* ------------------------------ base58 */
 
 static int b58enc(const uchar pub[32], uchar addr[44]) {
-  uchar digits[45];
-  int ndig = 0;
-  for (int i = 0; i < 32; i++) {
-    uint carry = pub[i];
-    for (int k = 0; k < ndig; k++) {
-      carry += (uint)digits[k] << 8;
-      digits[k] = (uchar)(carry % 58);
-      carry /= 58;
-    }
-    while (carry) {
-      digits[ndig++] = (uchar)(carry % 58);
-      carry /= 58;
-    }
-  }
-  int zeros = 0;
-  while (zeros < 32 && pub[zeros] == 0) zeros++;
-  int len = zeros + ndig;
-  for (int i = 0; i < zeros; i++) addr[i] = '1';
-  for (int i = 0; i < ndig; i++) addr[zeros + i] = B58_ALPHA[digits[ndig - 1 - i]];
-  return len;
+  uint x0 = ((uint)pub[28]<<24) | ((uint)pub[29]<<16) | ((uint)pub[30]<<8) | (uint)pub[31];
+  uint x1 = ((uint)pub[24]<<24) | ((uint)pub[25]<<16) | ((uint)pub[26]<<8) | (uint)pub[27];
+  uint x2 = ((uint)pub[20]<<24) | ((uint)pub[21]<<16) | ((uint)pub[22]<<8) | (uint)pub[23];
+  uint x3 = ((uint)pub[16]<<24) | ((uint)pub[17]<<16) | ((uint)pub[18]<<8) | (uint)pub[19];
+  uint x4 = ((uint)pub[12]<<24) | ((uint)pub[13]<<16) | ((uint)pub[14]<<8) | (uint)pub[15];
+  uint x5 = ((uint)pub[8]<<24) | ((uint)pub[9]<<16) | ((uint)pub[10]<<8) | (uint)pub[11];
+  uint x6 = ((uint)pub[4]<<24) | ((uint)pub[5]<<16) | ((uint)pub[6]<<8) | (uint)pub[7];
+  uint x7 = ((uint)pub[0]<<24) | ((uint)pub[1]<<16) | ((uint)pub[2]<<8) | (uint)pub[3];
+  ulong s0 = (ulong)x0 * 1UL + (ulong)x1 * 356826688UL + (ulong)x2 * 410450016UL + (ulong)x3 * 357132832UL + (ulong)x4 * 21339008UL + (ulong)x5 * 289024608UL + (ulong)x6 * 153715680UL + (ulong)x7 * 379377856UL;
+  ulong c1 = s0 / 656356768UL;
+  uint d0 = (uint)(s0 - c1 * 656356768UL);
+  ulong s1 = (ulong)x1 * 6UL + (ulong)x2 * 537767569UL + (ulong)x3 * 389432875UL + (ulong)x4 * 551597588UL + (ulong)x5 * 247894721UL + (ulong)x6 * 413102373UL + (ulong)x7 * 141436834UL + c1;
+  ulong c2 = s1 / 656356768UL;
+  uint d1 = (uint)(s1 - c2 * 656356768UL);
+  ulong s2 = (ulong)x2 * 42UL + (ulong)x3 * 127692781UL + (ulong)x4 * 385795061UL + (ulong)x5 * 294005210UL + (ulong)x6 * 209184527UL + (ulong)x7 * 214625350UL + c2;
+  ulong c3 = s2 / 656356768UL;
+  uint d2 = (uint)(s2 - c3 * 656356768UL);
+  ulong s3 = (ulong)x3 * 280UL + (ulong)x4 * 324463681UL + (ulong)x5 * 3737691UL + (ulong)x6 * 91512303UL + (ulong)x7 * 605448490UL + c3;
+  ulong c4 = s3 / 656356768UL;
+  uint d3 = (uint)(s3 - c4 * 656356768UL);
+  ulong s4 = (ulong)x4 * 1833UL + (ulong)x5 * 486083817UL + (ulong)x6 * 118408823UL + (ulong)x7 * 300156666UL + c4;
+  ulong c5 = s4 / 656356768UL;
+  uint d4 = (uint)(s4 - c5 * 656356768UL);
+  ulong s5 = (ulong)x5 * 11997UL + (ulong)x6 * 646269101UL + (ulong)x7 * 437087610UL + c5;
+  ulong c6 = s5 / 656356768UL;
+  uint d5 = (uint)(s5 - c6 * 656356768UL);
+  ulong s6 = (ulong)x6 * 78508UL + (ulong)x7 * 77223048UL + c6;
+  ulong c7 = s6 / 656356768UL;
+  uint d6 = (uint)(s6 - c7 * 656356768UL);
+  ulong s7 = (ulong)x7 * 513735UL + c7;
+  ulong c8 = s7 / 656356768UL;
+  uint d7 = (uint)(s7 - c8 * 656356768UL);
+  ulong s8 = c8;
+  uint d8 = (uint)s8;
+  uchar text[44];
+  text[43] = B58_ALPHA[(d0 / 1u) % 58u];
+  text[42] = B58_ALPHA[(d0 / 58u) % 58u];
+  text[41] = B58_ALPHA[(d0 / 3364u) % 58u];
+  text[40] = B58_ALPHA[(d0 / 195112u) % 58u];
+  text[39] = B58_ALPHA[(d0 / 11316496u) % 58u];
+  text[38] = B58_ALPHA[(d1 / 1u) % 58u];
+  text[37] = B58_ALPHA[(d1 / 58u) % 58u];
+  text[36] = B58_ALPHA[(d1 / 3364u) % 58u];
+  text[35] = B58_ALPHA[(d1 / 195112u) % 58u];
+  text[34] = B58_ALPHA[(d1 / 11316496u) % 58u];
+  text[33] = B58_ALPHA[(d2 / 1u) % 58u];
+  text[32] = B58_ALPHA[(d2 / 58u) % 58u];
+  text[31] = B58_ALPHA[(d2 / 3364u) % 58u];
+  text[30] = B58_ALPHA[(d2 / 195112u) % 58u];
+  text[29] = B58_ALPHA[(d2 / 11316496u) % 58u];
+  text[28] = B58_ALPHA[(d3 / 1u) % 58u];
+  text[27] = B58_ALPHA[(d3 / 58u) % 58u];
+  text[26] = B58_ALPHA[(d3 / 3364u) % 58u];
+  text[25] = B58_ALPHA[(d3 / 195112u) % 58u];
+  text[24] = B58_ALPHA[(d3 / 11316496u) % 58u];
+  text[23] = B58_ALPHA[(d4 / 1u) % 58u];
+  text[22] = B58_ALPHA[(d4 / 58u) % 58u];
+  text[21] = B58_ALPHA[(d4 / 3364u) % 58u];
+  text[20] = B58_ALPHA[(d4 / 195112u) % 58u];
+  text[19] = B58_ALPHA[(d4 / 11316496u) % 58u];
+  text[18] = B58_ALPHA[(d5 / 1u) % 58u];
+  text[17] = B58_ALPHA[(d5 / 58u) % 58u];
+  text[16] = B58_ALPHA[(d5 / 3364u) % 58u];
+  text[15] = B58_ALPHA[(d5 / 195112u) % 58u];
+  text[14] = B58_ALPHA[(d5 / 11316496u) % 58u];
+  text[13] = B58_ALPHA[(d6 / 1u) % 58u];
+  text[12] = B58_ALPHA[(d6 / 58u) % 58u];
+  text[11] = B58_ALPHA[(d6 / 3364u) % 58u];
+  text[10] = B58_ALPHA[(d6 / 195112u) % 58u];
+  text[9] = B58_ALPHA[(d6 / 11316496u) % 58u];
+  text[8] = B58_ALPHA[(d7 / 1u) % 58u];
+  text[7] = B58_ALPHA[(d7 / 58u) % 58u];
+  text[6] = B58_ALPHA[(d7 / 3364u) % 58u];
+  text[5] = B58_ALPHA[(d7 / 195112u) % 58u];
+  text[4] = B58_ALPHA[(d7 / 11316496u) % 58u];
+  text[3] = B58_ALPHA[(d8 / 1u) % 58u];
+  text[2] = B58_ALPHA[(d8 / 58u) % 58u];
+  text[1] = B58_ALPHA[(d8 / 3364u) % 58u];
+  text[0] = B58_ALPHA[(d8 / 195112u) % 58u];
+  int z=0; while (z<32 && pub[z]==0) z++;
+  int skip=0; while (skip<44 && text[skip]=='1') skip++;
+  skip-=z; int size=44-skip;
+  for (int j=0; j<size; j++) addr[j]=text[skip+j];
+  return size;
 }
 
 /* ------------------------------ pattern match (patterns uploaded at runtime,

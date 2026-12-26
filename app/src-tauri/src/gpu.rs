@@ -851,6 +851,69 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// Random keypairs almost never exercise long runs of leading zero bytes. Feed
+    /// arbitrary public bytes straight to the shipped encoder, including every
+    /// change in Base58 digit count and the carry into each five-digit group.
+    #[test]
+    #[ignore]
+    fn card_base58_handles_padding_and_carries() {
+        let mut cases = vec![[0u8; 32], [255; 32]];
+        for zeros in 0..32 {
+            for first in [1, 128, 255] {
+                for tail in [0, 255] {
+                    let mut bytes = [tail; 32];
+                    bytes[..zeros].fill(0);
+                    bytes[zeros] = first;
+                    cases.push(bytes);
+                }
+            }
+        }
+        for n in 1..=43 {
+            for digits in ["z".repeat(n), format!("2{}", "1".repeat(n)), format!("2{}2", "1".repeat(n - 1))] {
+                let bytes = bs58::decode(digits).into_vec().unwrap();
+                let mut padded = [0; 32];
+                padded[32 - bytes.len()..].copy_from_slice(&bytes);
+                cases.push(padded);
+            }
+        }
+
+        // Build just the encoder and its alphabet so the test can run on its own.
+        let alpha = SOURCE.lines().find(|l| l.starts_with("__constant uchar B58_ALPHA")).unwrap();
+        let body = &SOURCE[SOURCE.find("static int b58enc(").unwrap()..];
+        let encoder = body.split_once("static uchar norm_c(").unwrap().0;
+        let test = r#"
+            __kernel void encode(__global const uchar *src, __global uchar *out) {
+                int i = get_global_id(0);
+                uchar key[32], addr[44];
+                for (int j = 0; j < 32; j++) key[j] = src[i*32+j];
+                int n = b58enc(key, addr);
+                out[i*45] = (uchar)n;
+                for (int j = 0; j < n && j < 44; j++) out[i*45+1+j] = addr[j];
+            }
+        "#;
+        let device = pick().unwrap();
+        let context = Context::from_device(&device).unwrap();
+        #[allow(deprecated)]
+        let queue = unsafe { CommandQueue::create(&context, device.id(), 0) }.unwrap();
+        let program = Program::create_and_build_from_source(&context, &format!("{alpha}\n{encoder}\n{test}"), OPTS).unwrap();
+        let kernel = Kernel::create(&program, "encode").unwrap();
+        let mut rows = vec![0u8; cases.len() * 45];
+        // Each work item reads 32 bytes and writes at most 45. The read blocks until completion.
+        unsafe {
+            let input = Buffer::<u8>::create(&context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                cases.len() * 32, cases.as_mut_ptr().cast()).unwrap();
+            let output = Buffer::<u8>::create(&context, CL_MEM_READ_WRITE, rows.len(), ptr::null_mut()).unwrap();
+            ExecuteKernel::new(&kernel).set_arg(&input).set_arg(&output)
+                .set_global_work_size(cases.len()).enqueue_nd_range(&queue).unwrap();
+            queue.enqueue_read_buffer(&output, CL_BLOCKING, 0, &mut rows, &[]).unwrap();
+        }
+        for (i, (bytes, row)) in cases.iter().zip(rows.chunks_exact(45)).enumerate() {
+            let address = bs58::encode(bytes).into_string();
+            assert_eq!(row[0] as usize, address.len(), "Base58 length in case {i}");
+            assert_eq!(&row[1..1 + address.len()], address.as_bytes(), "Base58 digits in case {i}");
+        }
+    }
+
     /// The two builds are timed on the real card: the pick is written down, the card still agrees
     /// with the CPU afterwards, and a second engine takes the remembered build without timing again.
     /// `cargo test --release -- --ignored --nocapture card_picks` (the first run builds the second

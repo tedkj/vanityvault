@@ -7,9 +7,9 @@ this and confirm they come out byte for byte the same.
   comb.bin  32 x 256 precomputed multiples of the ed25519 base point, as little-endian int32,
             32 ints per entry (30 used, 2 padding).
 
-Every number in both files is computed by ed25519_ref.py; nothing is typed in by hand. The app does
-not trust either file anyway: at startup it derives 1024 keys on the GPU and compares each one with
-the CPU, and every address the GPU finds is derived again on the CPU before it is kept.
+ed25519_ref.py computes the table. kernelgen.py generates the OpenCL code, including the
+Base58 coefficients. At startup the app derives 1024 keys on the GPU and compares each one
+with the CPU. The CPU derives every address the GPU finds again before the app keeps it.
 """
 
 import hashlib
