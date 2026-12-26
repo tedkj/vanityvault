@@ -63,6 +63,13 @@ export const FAQ: Faq = [
         a: ['Yes. The hunt list searches for up to 5000 words at once and saves each find to your vault as it comes in.'],
       },
       {
+        q: 'Should I choose Desktop or Maximum?',
+        a: [
+          'Choose Desktop if you’re using the PC while it hunts. The graphics card works in shorter batches to keep the desktop responsive. Maximum uses larger batches for speed and may use more power. Stop waits for the current batch to finish.',
+          'Once the graphics card is ready, you can switch in the Engine panel on the left, even during a hunt. VanityVault remembers your choice on this PC.',
+        ],
+      },
+      {
         q: 'Why does the app say it’s setting up my graphics card?',
         a: [
           'It’s a one-time setup of about 2 to 4 minutes, the first time you hunt after a new graphics driver (the software for your graphics card, which Windows updates now and then). You can hunt in the meantime: it starts on the processor and moves to the graphics card by itself.',

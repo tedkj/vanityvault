@@ -4,8 +4,9 @@
   // Send window like every other request, so the exact message is shown before anything leaves.
   import { trap } from './focus';
   import { engine, type EngineDetails } from './engine';
+  import type { GpuProfile } from './prefs';
 
-  let { onClose, onChanged }: { onClose: () => void; onChanged: () => void } = $props();
+  let { gpuProfile, onClose, onChanged }: { gpuProfile: GpuProfile; onClose: () => void; onChanged: () => void } = $props();
 
   let d = $state<EngineDetails | null>(null);
   let busy = $state(false);
@@ -86,6 +87,14 @@
           </dd>
         </div>
         {#if d.card.state === 'ready'}
+          <div>
+            <dt>GPU profile</dt>
+            <dd>
+              <b>{gpuProfile === 'maximum' ? 'Maximum' : 'Desktop'}</b>
+              <span>Desktop uses shorter batches to keep your PC responsive. Maximum uses larger batches for speed. It may draw more power and take longer to stop.</span>
+              <span>Switch in the sidebar, even during a hunt. The change takes effect between batches.</span>
+            </dd>
+          </div>
           <div>
             <dt>Tuning</dt>
             <dd>

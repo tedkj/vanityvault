@@ -1,8 +1,10 @@
 // Small per-PC preferences, kept in the window's own storage. Nothing secret goes here.
 const AUTO = 'vv.autoBackup';
 const SORT = 'vv.vaultSort';
+const GPU = 'vv.gpuProfile';
 
 export type VaultSort = 'newest' | 'longest' | 'az';
+export type GpuProfile = 'desktop' | 'maximum';
 
 function read(key: string): string | null {
   try {
@@ -20,6 +22,13 @@ function write(key: string, value: string) {
 }
 
 export const prefs = {
+  /** Use shorter GPU batches unless the user chose Maximum on this PC. */
+  get gpuProfile(): GpuProfile {
+    return read(GPU) === 'maximum' ? 'maximum' : 'desktop';
+  },
+  set gpuProfile(profile: GpuProfile) {
+    write(GPU, profile);
+  },
   /** Back up new finds to VanityCloud by themselves, while signed in. Off unless chosen. */
   get autoBackup() {
     return read(AUTO) === '1';

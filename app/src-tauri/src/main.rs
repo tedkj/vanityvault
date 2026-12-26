@@ -148,6 +148,7 @@ fn main() {
             open_page,
             engine::about,
             engine::engine_details,
+            engine::engine_set_profile,
             engine::engine_retune,
             engine::engine_share,
             engine::engine_touch,

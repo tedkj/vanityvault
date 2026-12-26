@@ -215,6 +215,8 @@ fn tune_file(app: &AppHandle) -> Result<PathBuf, String> {
 
 pub struct Engine {
     run: Mutex<Option<Arc<AtomicBool>>>,
+    // The GPU lock is held for the whole hunt. Changing profiles must not wait for it.
+    profile: Mutex<gpu::Profile>,
     gpu: Arc<Mutex<Option<Gpu>>>,
     card: Arc<Mutex<Card>>,
     /// The last click, key press or scroll the window reported.
@@ -346,7 +348,15 @@ fn lock_all(app: &AppHandle) -> Result<(), String> {
 impl Default for Engine {
     fn default() -> Self {
         let card = Card { state: "starting", ..Card::default() };
-        Self { run: Mutex::default(), gpu: Arc::default(), card: Arc::new(Mutex::new(card)), touched: Arc::new(Mutex::new(Instant::now())), failures: Arc::default(), busy: Arc::default() }
+        Self {
+            run: Mutex::default(),
+            profile: Mutex::default(),
+            gpu: Arc::default(),
+            card: Arc::new(Mutex::new(card)),
+            touched: Arc::new(Mutex::new(Instant::now())),
+            failures: Arc::default(),
+            busy: Arc::default(),
+        }
     }
 }
 
@@ -654,6 +664,7 @@ impl Hunt {
 
     /// Hunts on the card until the hunt is over, or until something goes wrong with the card.
     fn card_loop(&self, gpu: &mut Gpu, card: &Mutex<Card>) -> Result<(), Trouble> {
+        let engine = self.app.state::<Engine>();
         gpu.set_pattern(self.pat.as_deref())?;
         gpu.set_list(None)?;
         let mut seen = u64::MAX;
@@ -664,6 +675,8 @@ impl Hunt {
                     None => gpu.set_list(Some(&table))?,
                 }
             }
+            let profile = *engine.profile.held();
+            gpu.set_profile(profile);
             let (n, seeds) = gpu.batch()?;
             self.tried.fetch_add(n, Ordering::Relaxed);
             if let Some(note) = gpu.take_note() {
@@ -775,6 +788,11 @@ fn reopen(app: AppHandle, gpu: Arc<Mutex<Option<Gpu>>>, card: Arc<Mutex<Card>>) 
 #[tauri::command]
 pub fn about(engine: State<Engine>) -> About {
     about_now(engine.card.held().clone())
+}
+
+#[tauri::command]
+pub fn engine_set_profile(engine: State<Engine>, profile: gpu::Profile) {
+    *engine.profile.held() = profile;
 }
 
 #[tauri::command]

@@ -164,6 +164,17 @@ Get-AuthenticodeSignature .\VanityVault_0.4.1_x64-setup.exe | Format-List
 
 ## The graphics card tunes itself
 
+When the GPU is ready, choose a profile under its name in the Engine sidebar. You can switch
+while hunting. The change applies between batches, and the app remembers your choice on this PC.
+
+- **Desktop** is the default for using the PC while hunting. It aims for batches of 40–60 ms.
+- **Maximum** gives the GPU more work per batch to favor speed. It aims for 130–160 ms and may
+  use more power. Stop and new finds wait for the current batch to finish.
+
+These are timing targets. The app adjusts to the card and its current load. Both profiles use
+the same key program and checks. Neither changes the card's clocks, voltage or power limits.
+If you switch during a timing comparison, the app starts the measurements again for both builds.
+
 Which build of the key program is fastest depends on the card. NVIDIA's compiler can be held to 128
 registers a thread: measured, that is 26% faster on an RTX 2060 SUPER and 4% on an RTX 5080. So the
 app doesn't guess. On an NVIDIA card it hasn't met, it builds that second version in the background from

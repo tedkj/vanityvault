@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
 use chacha20::ChaCha20;
@@ -73,8 +73,35 @@ const SELFTEST_ROW: usize = 141;
 const ITEMS_START: usize = 1 << 13;
 const ITEMS_MIN: usize = 1 << 10;
 const ITEMS_MAX: usize = 1 << 21;
-const BATCH_MS_LOW: u128 = 40;
-const BATCH_MS_HIGH: u128 = 160;
+
+/// How long the GPU should work between opportunities to handle a find or stop.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Profile {
+    #[default]
+    Desktop,
+    Maximum,
+}
+
+impl Profile {
+    /// Scale by the measured rate. Keep the size steady within the target
+    /// range so ordinary timing noise doesn't interrupt tuning.
+    fn next_items(self, items: usize, local: usize, elapsed: Duration) -> usize {
+        let (low, target, high) = match self {
+            Self::Desktop => (40_000, 52_000, 60_000),
+            Self::Maximum => (130_000, 145_000, 160_000),
+        };
+        let micros = elapsed.as_micros().max(1);
+        if (low..=high).contains(&micros) {
+            return items;
+        }
+        // Grow at most twofold on a fast sample. Shrink promptly on a busy
+        // card. The local size is a power of two and divides both limits.
+        let wanted = (items as u128 * target / micros).min((2 * items) as u128) as usize;
+        let aligned = ((wanted + local / 2) / local) * local;
+        aligned.clamp(ITEMS_MIN.max(local), ITEMS_MAX)
+    }
+}
 
 const OPTS: &str = "-cl-std=CL1.2";
 /// The second build: the same program with NVIDIA's compiler held to 128 registers a thread.
@@ -175,6 +202,8 @@ pub struct Gpu {
     /// The best 30-second average so far, and the stretch being measured now.
     best: f64,
     span: Lap,
+    profile: Profile,
+    last_batch: Option<(usize, Duration)>,
     tune: Tune,
     /// Where the answer is remembered, once the engine has been told.
     record: Option<PathBuf>,
@@ -296,6 +325,8 @@ impl Gpu {
             nvidia,
             best: 0.0,
             span: Lap::default(),
+            profile: Profile::default(),
+            last_batch: None,
             tune: Tune::Off,
             record: None,
             note: String::new(),
@@ -599,6 +630,29 @@ impl Gpu {
         }
     }
 
+    /// Called by the worker between batches. Never mix profiles in a timing
+    /// comparison or in a 30-second best speed. Keep any compiled programs.
+    pub fn set_profile(&mut self, profile: Profile) {
+        if self.profile == profile {
+            return;
+        }
+        self.profile = profile;
+        if let Some((items, elapsed)) = self.last_batch {
+            self.items = profile.next_items(items, self.local, elapsed);
+        }
+        self.steady = 0;
+        self.span = Lap::default();
+        match &mut self.tune {
+            Tune::Timing { stock, other, turn, .. } => {
+                *stock = Lap::default();
+                *other = Lap::default();
+                *turn = 0;
+            }
+            Tune::Clocking { lap } => *lap = Lap::default(),
+            Tune::Off | Tune::Building { .. } => {}
+        }
+    }
+
     /// Makes and checks one batch of keys. Returns how many were tried and the seeds whose
     /// address the card says matched.
     pub fn batch(&mut self) -> Result<(u64, Vec<Seed>), Trouble> {
@@ -673,11 +727,12 @@ impl Gpu {
         }
 
         let took = t0.elapsed();
-        let ms = took.as_millis();
+        self.last_batch = Some((items, took));
         let made = (items * K) as u64;
         match &mut self.tune {
-            // The batch size stays put while the builds are compared.
-            Tune::Timing { stock, other, turn, .. } => {
+            // Let the new size settle after switching, then hold it fixed
+            // while the two builds take turns.
+            Tune::Timing { stock, other, turn, .. } if self.steady >= 4 => {
                 let lap = if alt_turn { other } else { stock };
                 if lap.begun {
                     lap.keys += made;
@@ -705,14 +760,11 @@ impl Gpu {
                     *keys += made;
                     *secs += took.as_secs_f64();
                 }
-                if ms < BATCH_MS_LOW && self.items < ITEMS_MAX {
-                    self.items *= 2;
-                    self.steady = 0;
-                } else if ms > BATCH_MS_HIGH && self.items > ITEMS_MIN.max(self.local) {
-                    self.items /= 2;
-                    self.steady = 0;
+                self.items = self.profile.next_items(items, self.local, took);
+                if self.items == items {
+                    self.steady = self.steady.saturating_add(1);
                 } else {
-                    self.steady += 1;
+                    self.steady = 0;
                 }
             }
         }
@@ -814,6 +866,52 @@ mod tests {
     use super::*;
     use crate::list::Words;
     use crate::pattern::ALPHABET;
+
+    #[test]
+    fn gpu_profile_defaults_to_desktop_and_accepts_only_the_two_modes() {
+        assert_eq!(Profile::default(), Profile::Desktop);
+        for (name, mode) in [("desktop", Profile::Desktop), ("maximum", Profile::Maximum)] {
+            let value = serde_json::Value::String(name.into());
+            assert_eq!(serde_json::from_value::<Profile>(value).unwrap(), mode);
+        }
+        assert!(serde_json::from_str::<Profile>(r#""balanced""#).is_err());
+    }
+
+    #[test]
+    fn profiles_settle_at_different_batch_times_across_cards() {
+        for local in [1, 32, 64, 128] {
+            for rate in [2_000_000., 20_000_000., 150_000_000., 400_000_000.] {
+                let elapsed = |n: usize| Duration::from_secs_f64((n * K) as f64 / rate);
+                let mut n = ITEMS_START;
+                for (profile, low, high) in [(Profile::Desktop, 40, 60), (Profile::Maximum, 130, 160), (Profile::Desktop, 40, 60)] {
+                    for _ in 0..12 {
+                        n = profile.next_items(n, local, elapsed(n));
+                        assert_eq!(n % local, 0);
+                        assert!((ITEMS_MIN..=ITEMS_MAX).contains(&n));
+                    }
+                    assert!((low..=high).contains(&elapsed(n).as_millis()), "{profile:?} {rate} {n}");
+                    assert_eq!(profile.next_items(n, local, elapsed(n)), n);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn profile_limits_handle_stalls_and_do_not_bounce_between_two_sizes() {
+        for profile in [Profile::Desktop, Profile::Maximum] {
+            assert_eq!(profile.next_items(ITEMS_START, 128, Duration::ZERO), 2 * ITEMS_START);
+            assert_eq!(profile.next_items(ITEMS_MAX, 128, Duration::ZERO), ITEMS_MAX);
+            assert_eq!(profile.next_items(ITEMS_START, 128, Duration::from_secs(30)), ITEMS_MIN);
+            assert_eq!(profile.next_items(ITEMS_MIN, 128, Duration::from_secs(1)), ITEMS_MIN);
+        }
+        // Doubling this 110 ms batch would overshoot 160 ms and make tuning oscillate.
+        let initial = 1 << 19;
+        let n = Profile::Maximum.next_items(initial, 128, Duration::from_millis(110));
+        assert!(n > initial && n < 2 * initial);
+        assert_eq!(Profile::Maximum.next_items(n, 128, Duration::from_millis(145)), n);
+        assert_eq!(Profile::Desktop.next_items(initial, 128, Duration::from_millis(55)), initial);
+        assert!(Profile::Desktop.next_items(n, 128, Duration::from_millis(145)) < n / 2);
+    }
 
     #[test]
     fn a_real_card_beats_a_built_in_one() {
@@ -939,10 +1037,19 @@ mod tests {
             }
         };
         let t0 = Instant::now();
+        let mut switched = false;
         while remembered(&path).is_empty() {
             assert!(t0.elapsed().as_secs() < 1200, "the card was never tuned");
             fits(gpu.batch().unwrap().1);
+            if !switched && matches!(gpu.tune, Tune::Timing { turn, .. } if turn >= 4) {
+                gpu.set_profile(Profile::Maximum);
+                assert_eq!(gpu.steady, 0);
+                let Tune::Timing { stock, other, turn, .. } = &gpu.tune else { panic!("lost the compiled build") };
+                assert_eq!((stock.keys, other.keys, *turn), (0, 0, 0));
+                switched = true;
+            }
         }
+        assert!(switched);
         let t = remembered(&path).pop().unwrap();
         println!(
             "{} ({}): stock {:.2} M/s, {ALT} {:.2} M/s -> {}. built in {:.0} s; hunted {:.0} s meanwhile at {:.2} M/s. note: {:?}",
@@ -960,6 +1067,16 @@ mod tests {
         assert!(t.stock_rate > 0.0 && t.alt_rate > 0.0);
         assert_eq!(t.choice == ALT, t.alt_rate > t.stock_rate * TUNE_GAIN);
         assert_eq!(gpu._alt.is_some(), t.choice == ALT);
+        assert!(matches!(gpu.tune, Tune::Off));
+        // Switching back after tuning preserves its result, clears the partial
+        // speed sample, and verifies the very next batch under the new profile.
+        let best = gpu.best;
+        gpu.span.keys = 123;
+        gpu.set_profile(Profile::Maximum);
+        assert_eq!(gpu.span.keys, 123);
+        gpu.set_profile(Profile::Desktop);
+        assert_eq!(gpu.span.keys, 0);
+        assert_eq!(gpu.best, best);
         assert!(matches!(gpu.tune, Tune::Off));
         // The card still finds real matches with whichever build won.
         for _ in 0..4 {

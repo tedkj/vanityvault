@@ -4,6 +4,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { getVersion } from '@tauri-apps/api/app';
+import type { GpuProfile } from './prefs';
 
 // `vaultError` is empty unless writing waiting finds to the vault file just failed.
 // `hunt` is the number the window gave the hunt: a late word from an earlier hunt is not about this one.
@@ -80,6 +81,7 @@ if (import.meta.env.DEV && !inTauri)
 const real = {
   about: () => invoke<About>('about'),
   engineDetails: () => invoke<EngineDetails>('engine_details'),
+  engineSetProfile: (profile: GpuProfile) => invoke<void>('engine_set_profile', { profile }),
   engineRetune: () => invoke<void>('engine_retune'),
   // Yes opens the Send window with the exact message; "Don't send" there rejects, and nothing is sent.
   engineShare: (yes: boolean) => invoke<void>('engine_share', { yes }),
@@ -226,6 +228,7 @@ function mock(): typeof real {
   const box = () => ({ nonce: fake(24), ct: fake(48) });
   let timer = 0;
   let ready = false;
+  let profile: GpuProfile = 'desktop';
   const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
   const est = (s: string, e: string, list: string, soonTries = 0): Estimate => {
     const words = list.split(/[\s,;]+/).filter(Boolean);
@@ -243,6 +246,7 @@ function mock(): typeof real {
   return {
     about: async () => ({ threads: 15, cpu: 'Preview Processor 9000', card: { state: 'starting', name: '', note: '', tuning: false, driver: '', vendor: '', changed: '' } }),
     engineDetails: async () => ({ cpu: 'Preview Processor 9000', threads: 15, card: { ...previewCard, tuning: false }, tuned: { ...previewTuned } }),
+    engineSetProfile: async (next) => { profile = next; },
     engineRetune: async () => void (previewTuned.redo = true),
     engineShare: async (yes) => void (previewTuned.shared = yes ? 'yes' : 'no'),
     onAbout: (cb) => {
@@ -263,7 +267,7 @@ function mock(): typeof real {
       let goal = -Math.log(1 - Math.random()) * mean;
       (window as unknown as Record<string, unknown>).__findNow = () => (goal = 0);
       timer = window.setInterval(() => {
-        const rate = ready ? 143e6 + (Math.random() - 0.5) * 3e6 : 1.02e6 + (Math.random() - 0.5) * 6e4;
+        const rate = ready ? (profile === 'maximum' ? 149e6 : 143e6) + (Math.random() - 0.5) * 3e6 : 1.02e6 + (Math.random() - 0.5) * 6e4;
         tried += rate / 4;
         // Every couple of seconds the preview pretends a list word was found.
         if (words.length && ++beat % 7 === 0) {

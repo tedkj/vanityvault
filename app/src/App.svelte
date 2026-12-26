@@ -10,7 +10,7 @@
   import MoreBelow from './lib/MoreBelow.svelte';
   import { cardModel } from './lib/format';
   import { engine, win, type About, type Entry, type EngineDetails, type Status } from './lib/engine';
-  import { prefs } from './lib/prefs';
+  import { prefs, type GpuProfile } from './lib/prefs';
   import Logo from './lib/Logo.svelte';
   import SaveKey from './lib/SaveKey.svelte';
   import { trap } from './lib/focus';
@@ -24,6 +24,27 @@
   // The Engine window, and whether the question about sharing the card's speed is still open.
   let engineOpen = $state(false);
   const MAKER = { nvidia: 'NVIDIA', amd: 'AMD', intel: 'Intel', '': '' } as const;
+  let gpuProfile = $state<GpuProfile>('desktop');
+  let profileError = $state(false);
+  let profileWrites = Promise.resolve();
+  let profileEpoch = 0;
+  // Apply clicks in order, including the startup preference. A late reply after
+  // Delete everything must never put the old choice back into local storage.
+  function setGpuProfile(next: GpuProfile, remember = true) {
+    const epoch = profileEpoch;
+    profileWrites = profileWrites.then(async () => {
+      if (epoch !== profileEpoch) return;
+      try {
+        await engine.engineSetProfile(next);
+        if (epoch !== profileEpoch) return;
+        gpuProfile = next;
+        if (remember) prefs.gpuProfile = next;
+        profileError = false;
+      } catch {
+        if (epoch === profileEpoch) profileError = true;
+      }
+    });
+  }
   // The areas the screens are shown in, for the scroll arrow.
   let mainEl = $state<HTMLElement>();
   let gateEl = $state<HTMLElement>();
@@ -106,6 +127,7 @@
   });
 
   $effect(() => {
+    setGpuProfile(prefs.gpuProfile, false);
     engine.about().then((a) => (about = a));
     engine.status().then((s) => {
       status = s;
@@ -132,7 +154,11 @@
     refresh();
   }
   // "Delete everything" finished: the vault is gone, so back to making a new one.
-  function deleted() {
+  function deleted(clearSettings = true) {
+    if (clearSettings) {
+      profileEpoch++;
+      setGpuProfile('desktop', false);
+    }
     entries = [];
     reset();
     tab = 'hunt';
@@ -140,7 +166,7 @@
   }
   // The vault nobody could open was set aside: back to making a new one, saying where the old one is.
   function setAside(path: string) {
-    deleted();
+    deleted(false);
     lockNote = `Your old vault file is safe: ${path}`;
   }
   // What the lock screen should say about the lock itself: a write that failed, a hunt that was stopped.
@@ -287,6 +313,19 @@
           <b>GPU{#if about.card.vendor}<span class="maker"> &middot; {MAKER[about.card.vendor]}</span>{/if}</b>
           <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
           <div class="model" title={about.card.name} onclick={warm}>{cardModel(about.card.name)}</div>
+          <div class="profiles" role="group" aria-label="GPU profile">
+            <button
+              aria-pressed={gpuProfile === 'desktop'}
+              title="Shorter batches keep your PC responsive while you use it."
+              onclick={() => setGpuProfile('desktop')}
+            >Desktop</button>
+            <button
+              aria-pressed={gpuProfile === 'maximum'}
+              title="Larger batches can hunt faster, use more power and take longer to stop."
+              onclick={() => setGpuProfile('maximum')}
+            >Maximum</button>
+          </div>
+          {#if profileError}<div class="profile-error" role="alert">Couldn’t apply the GPU profile. Try again.</div>{/if}
           {#if feet}<div class="soon">{huntLive ? "Currently also heating someone's feet. \u{1F9B6}" : "Idle, and someone's feet are getting cold. \u{1F9B6}"}</div>{/if}
         {:else}
           <b>CPU</b>
@@ -327,7 +366,7 @@
       <MoreBelow host={gateEl} />
     </main>
   {/if}
-  {#if engineOpen}<EngineSheet onClose={() => (engineOpen = false)} onChanged={() => engine.engineDetails().then((d) => (details = d))} />{/if}
+  {#if engineOpen}<EngineSheet {gpuProfile} onClose={() => (engineOpen = false)} onChanged={() => engine.engineDetails().then((d) => (details = d))} />{/if}
 {#if newKey.value}<SaveKey />{/if}
 {#if closeErr}
   <div class="veil closing">
@@ -490,6 +529,44 @@
     overflow: hidden;
     white-space: nowrap;
     text-overflow: ellipsis;
+  }
+  .profiles {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 2px;
+    margin-top: 10px;
+    padding: 3px;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    background: var(--ink2);
+  }
+  .profiles button {
+    justify-content: center;
+    padding: 6px 0;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1.35;
+  }
+  .profiles button:hover {
+    background: var(--ink3);
+  }
+  .profiles button[aria-pressed='true'] {
+    background: rgba(25, 211, 243, 0.12);
+    color: var(--cyan);
+  }
+  .profiles button:last-child[aria-pressed='true'] {
+    background: rgba(20, 241, 149, 0.12);
+    color: var(--green);
+  }
+  .profiles button:focus-visible {
+    outline: 2px solid var(--text);
+    outline-offset: 1px;
+  }
+  .profile-error {
+    color: var(--red);
+    margin-top: 6px;
+    line-height: 1.4;
   }
   .eng .soon {
     color: var(--dim);
