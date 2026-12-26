@@ -9,7 +9,6 @@
 //! A hunt looks for the main pattern, for the words of the hunt list (see `list.rs`), or both.
 //! Finding the main pattern ends the hunt. A hunt list find is kept and the hunt carries on.
 
-use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -26,6 +25,7 @@ use crate::backup::SharedBackup;
 use crate::gpu::{self, Gpu, Trouble, Tuned};
 use crate::list::{Packed, Taken, Words};
 use crate::pattern::Pattern;
+use crate::speed::Speed;
 use crate::vault::{self, Entry, EntryView, Opened, Strength, Vault};
 use crate::Held;
 
@@ -140,6 +140,8 @@ struct Tick {
     hunt: u64,
     tried: u64,
     rate: f64,
+    /// Average with and without window focus. Zero until enough work has been measured.
+    focus_rates: [f64; 2],
     elapsed_ms: u64,
     /// True while the graphics card is doing the work.
     gpu: bool,
@@ -215,6 +217,7 @@ fn tune_file(app: &AppHandle) -> Result<PathBuf, String> {
 
 pub struct Engine {
     run: Mutex<Option<Arc<AtomicBool>>>,
+    focused: AtomicBool,
     // The GPU lock is held for the whole hunt. Changing profiles must not wait for it.
     profile: Mutex<gpu::Profile>,
     gpu: Arc<Mutex<Option<Gpu>>>,
@@ -350,6 +353,7 @@ impl Default for Engine {
         let card = Card { state: "starting", ..Card::default() };
         Self {
             run: Mutex::default(),
+            focused: AtomicBool::new(true),
             profile: Mutex::default(),
             gpu: Arc::default(),
             card: Arc::new(Mutex::new(card)),
@@ -361,6 +365,10 @@ impl Default for Engine {
 }
 
 impl Engine {
+    pub(crate) fn set_focus(&self, focused: bool) {
+        self.focused.store(focused, Ordering::Relaxed);
+    }
+
     pub(crate) fn stop(&self) {
         if let Some(run) = self.run.held().take() {
             run.store(false, Ordering::SeqCst);
@@ -477,7 +485,7 @@ struct Hunt {
     /// batch after Stop is still the key the user was after, and is kept.
     won: Arc<AtomicBool>,
     tried: Arc<AtomicU64>,
-    on_gpu: Arc<AtomicBool>,
+    speed: Arc<Mutex<Speed>>,
     vault: SharedVault,
     app: AppHandle,
     /// The engine's count of live hunt threads (`Engine::busy`).
@@ -500,7 +508,7 @@ impl Hunt {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(hunt))).is_err() {
                 run.store(false, Ordering::SeqCst);
                 let vault_error = "The hunt stopped after an internal error. What it found before is safe.".to_string();
-                let _ = app.emit("hunt-tick", Tick { hunt: id, tried: tried.load(Ordering::Relaxed), rate: 0.0, elapsed_ms: 0, gpu: false, vault_error });
+                let _ = app.emit("hunt-tick", Tick { hunt: id, tried: tried.load(Ordering::Relaxed), rate: 0.0, focus_rates: [0.0; 2], elapsed_ms: 0, gpu: false, vault_error });
             }
         });
     }
@@ -575,7 +583,8 @@ impl Hunt {
     /// Each group gets its own stop flag. A driver error just after a handoff can switch the
     /// hunt back to CPU before the old workers have checked their flags.
     fn on_cpu(&self) -> Arc<AtomicBool> {
-        self.on_gpu.store(false, Ordering::Relaxed);
+        let focused = self.app.state::<Engine>().focused.load(Ordering::Relaxed);
+        *self.speed.held() = Speed::new(false, Instant::now(), self.tried.load(Ordering::Relaxed), focused);
         let active = Arc::new(AtomicBool::new(true));
         for _ in 0..threads() {
             if !self.run.load(Ordering::Relaxed) {
@@ -653,7 +662,6 @@ impl Hunt {
             let state = card.held().state;
             if state == "ready" {
                 active.store(false, Ordering::Relaxed);
-                self.on_gpu.store(true, Ordering::Relaxed);
                 return self.on_card(gpu, card);
             }
             if state == "none" {
@@ -667,6 +675,7 @@ impl Hunt {
         let engine = self.app.state::<Engine>();
         gpu.set_pattern(self.pat.as_deref())?;
         gpu.set_list(None)?;
+        let mut last_profile = None;
         let mut seen = u64::MAX;
         while self.run.load(Ordering::Relaxed) {
             if let Some((table, changed)) = self.newer_table(&mut seen) {
@@ -676,9 +685,14 @@ impl Hunt {
                 }
             }
             let profile = *engine.profile.held();
-            gpu.set_profile(profile);
+            if last_profile != Some(profile) {
+                gpu.set_profile(profile);
+                last_profile = Some(profile);
+                *self.speed.held() = Speed::new(true, Instant::now(), self.tried.load(Ordering::Relaxed), engine.focused.load(Ordering::Relaxed));
+            }
             let (n, seeds) = gpu.batch()?;
-            self.tried.fetch_add(n, Ordering::Relaxed);
+            let tried = self.tried.fetch_add(n, Ordering::Relaxed) + n;
+            self.speed.held().record(Instant::now(), tried, engine.focused.load(Ordering::Relaxed));
             if let Some(note) = gpu.take_note() {
                 let now = {
                     let mut c = card.held();
@@ -697,12 +711,11 @@ impl Hunt {
         Ok(())
     }
 
-    /// Reports progress four times a second. The speed is an average over the last two seconds,
-    /// which stays steady even though the graphics card counts in big batches.
+    /// Progress stays live at four ticks a second. Speed has its own time window.
     fn reporter(self) {
         stay_awake(true);
         let t0 = Instant::now();
-        let mut window = VecDeque::from([(0u64, t0)]);
+        let engine = self.app.state::<Engine>();
         loop {
             std::thread::sleep(Duration::from_millis(250));
             if !self.run.load(Ordering::Relaxed) {
@@ -724,7 +737,7 @@ impl Hunt {
                     flushed
                 };
                 if let Err(vault_error) = flushed {
-                    let tick = Tick { hunt: self.id, tried: self.tried.load(Ordering::Relaxed), rate: 0.0, elapsed_ms: t0.elapsed().as_millis() as u64, gpu: false, vault_error };
+                    let tick = Tick { hunt: self.id, tried: self.tried.load(Ordering::Relaxed), rate: 0.0, focus_rates: [0.0; 2], elapsed_ms: t0.elapsed().as_millis() as u64, gpu: false, vault_error };
                     let _ = self.app.emit("hunt-tick", tick);
                 }
                 // A worker can finish the last word before another has reported an earlier one.
@@ -735,7 +748,6 @@ impl Hunt {
                 // lock, a thread that died), the window hears that it is over. Unless a new hunt
                 // has started since: the window shows that one, and it is not over. The check
                 // and the message happen under the lock a new hunt is installed under.
-                let engine = self.app.state::<Engine>();
                 let current = engine.run.held();
                 if !current.as_ref().is_some_and(|run| !Arc::ptr_eq(run, &self.run)) {
                     if let Some(finds) = complete {
@@ -746,18 +758,15 @@ impl Hunt {
                 break;
             }
             let vault_error = self.vault.held().save_due().err().unwrap_or_default();
-            let (now, now_t) = (self.tried.load(Ordering::Relaxed), Instant::now());
-            if window.len() == 8 {
-                window.pop_front();
-            }
-            let (then, then_t) = window[0];
-            window.push_back((now, now_t));
+            let tried = self.tried.load(Ordering::Relaxed);
+            let (rate, gpu, focus_rates) = self.speed.held().read(Instant::now(), tried, engine.focused.load(Ordering::Relaxed));
             let tick = Tick {
                 hunt: self.id,
-                tried: now,
-                rate: (now - then) as f64 / (now_t - then_t).as_secs_f64(),
+                tried,
+                rate,
+                focus_rates,
                 elapsed_ms: t0.elapsed().as_millis() as u64,
-                gpu: self.on_gpu.load(Ordering::Relaxed),
+                gpu,
                 vault_error,
             };
             let _ = self.app.emit("hunt-tick", tick);
@@ -879,7 +888,7 @@ pub fn hunt_start(
         list: words.map(|w| Arc::new(List::new(w))),
         run,
         tried: Arc::default(),
-        on_gpu: Arc::new(AtomicBool::new(on_gpu)),
+        speed: Arc::new(Mutex::new(Speed::new(on_gpu, Instant::now(), 0, engine.focused.load(Ordering::Relaxed)))),
         vault: vault.inner().clone(),
         app,
         busy: engine.busy.clone(),

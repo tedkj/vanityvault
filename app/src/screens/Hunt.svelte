@@ -47,6 +47,7 @@
   let err = $state('');
   let tried = $state(0);
   let rate = $state(0);
+  let focusRates = $state<[number, number]>([0, 0]);
   let lastRate = $state(0);
   let elapsedMs = $state(0);
   let peak = $state(0);
@@ -176,8 +177,10 @@
       // Said for ten seconds after the last failed write, so it can be read.
       if (t.vaultError) ((saveErr = t.vaultError), (badAt = Date.now()));
       else if (saveErr && phase === 'running' && Date.now() - badAt > 10_000) saveErr = '';
+      // A zero clears stale speed on a stall or processor/profile change.
+      rate = t.rate;
+      focusRates = t.focusRates;
       if (t.rate > 0) {
-        rate = t.rate;
         lastRate = t.rate;
         peak = Math.max(peak, t.rate);
       }
@@ -240,7 +243,13 @@
   const typical = $derived(mean || listMean);
   const chance = $derived(typical ? 1 - Math.exp(-Math.max(0, mean ? tried : tried - since) / typical) : 0);
   const speed = $derived(
-    rate >= 1e6 ? { v: (rate / 1e6).toFixed(rate >= 1e7 ? 1 : 2), u: 'million / second' } : { v: Math.round(rate / 1e3).toString(), u: 'thousand / second' },
+    rate === 0 ? { v: '…', u: 'measuring' } :
+      rate >= 1e6 ? { v: (rate / 1e6).toFixed(rate >= 1e7 ? 1 : 2), u: 'million / second' } : { v: Math.round(rate / 1e3).toString(), u: 'thousand / second' },
+  );
+  const comparison = (value: number) => value === 0 ? 'needs 5 seconds' :
+    value >= 1e6 ? `${(value / 1e6).toFixed(2)} M/s` : `${Math.round(value / 1e3)} K/s`;
+  const speedHint = $derived(
+    `8-second moving average, updated once a second.\nAverages since the hunt or last engine change\nFocused · ${comparison(focusRates[0])}\nBackground · ${comparison(focusRates[1])}`,
   );
   // Once per PC: the first hunt to try more keys than there are people.
   let earth = $state(false);
@@ -269,6 +278,7 @@
     copied = '';
     finds = [];
     findCount = lost = tried = since = rate = elapsedMs = peak = 0;
+    focusRates = [0, 0];
     note = saveErr = fileErr = '';
     found = null;
     hush();
@@ -389,7 +399,7 @@
     <div class="addr mono"><span class="lock">{start}</span>{noise}<span class="lock">{end}</span></div>
 
     <div class="top">
-      <div class="speed">{speed.v}<small>{speed.u}</small></div>
+      <div class="speed" title={speedHint}>{speed.v}<small>{speed.u}</small></div>
       <Chips
         cpu={!onGpu}
         gpu={onGpu}
@@ -802,6 +812,17 @@
     color: var(--mute);
     font-weight: 400;
     margin-left: 12px;
+  }
+  /* Leave room for both chips at the minimum window size. */
+  @media (max-width: 1160px) {
+    .speed {
+      font-size: 7.6vw;
+    }
+    .speed small {
+      display: block;
+      margin: 5px 0 0 4px;
+      font-size: 15px;
+    }
   }
   .bar {
     display: flex;

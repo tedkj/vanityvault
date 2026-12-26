@@ -63,6 +63,13 @@ export const FAQ: Faq = [
         a: ['Yes. The hunt list searches for up to 5000 words at once and saves each find to your vault as it comes in.'],
       },
       {
+        q: 'How is hunt speed measured?',
+        a: [
+          'The large number updates once a second and averages about eight seconds of work. The GPU reports full batches, so the app measures the time between completed batches. The total tried keeps updating four times a second.',
+          'Hover over the speed to compare time with this window in focus and time in the background. Each average appears after five seconds of work in that state. Starting a hunt, switching GPU profiles or moving between CPU and GPU resets the comparison. Other apps using the graphics card can affect either number.',
+        ],
+      },
+      {
         q: 'Should I choose Desktop or Maximum?',
         a: [
           'Choose Desktop if you’re using the PC while it hunts. The graphics card works in shorter batches to keep the desktop responsive. Maximum uses larger batches for speed and may use more power. Stop waits for the current batch to finish.',

@@ -8,7 +8,8 @@ import type { GpuProfile } from './prefs';
 
 // `vaultError` is empty unless writing waiting finds to the vault file just failed.
 // `hunt` is the number the window gave the hunt: a late word from an earlier hunt is not about this one.
-export type Tick = { hunt: number; tried: number; rate: number; elapsedMs: number; gpu: boolean; vaultError: string };
+// rate is the core's smoothed readout. focusRates compares focused and unfocused time in this hunt.
+export type Tick = { hunt: number; tried: number; rate: number; focusRates: [number, number]; elapsedMs: number; gpu: boolean; vaultError: string };
 export type Entry = { address: string; prefixLen: number; suffixLen: number; tries: number; at: number };
 // `finds` counts the hunt list finds so far in the running hunt.
 // `waiting`: not in the vault file yet, but held, and written at the next chance. `listMean`: the
@@ -264,6 +265,8 @@ function mock(): typeof real {
       clearInterval(timer);
       let tried = 0;
       const t0 = performance.now();
+      let shown = 0;
+      let refreshed = t0;
       let goal = -Math.log(1 - Math.random()) * mean;
       (window as unknown as Record<string, unknown>).__findNow = () => (goal = 0);
       timer = window.setInterval(() => {
@@ -279,7 +282,12 @@ function mock(): typeof real {
           finds++;
           findCbs.forEach((cb) => cb({ ...entry, hunt, saved: true, waiting: false, error: '', finds, listMean: numbers.listMean }));
         }
-        if (tried < goal) return ticks.forEach((cb) => cb({ hunt, tried, rate, elapsedMs: performance.now() - t0, gpu: ready, vaultError: '' }));
+        const now = performance.now();
+        if (now - refreshed >= 1000) {
+          shown = rate;
+          refreshed = now;
+        }
+        if (tried < goal) return ticks.forEach((cb) => cb({ hunt, tried, rate: shown, focusRates: [0, 0], elapsedMs: now - t0, gpu: ready, vaultError: '' }));
         clearInterval(timer);
         let mid = '';
         for (let i = 0; i < 43 - s.length - e.length; i++) mid += B58[(Math.random() * 58) | 0];

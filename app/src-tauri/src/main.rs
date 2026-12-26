@@ -7,6 +7,7 @@ mod gpu;
 mod list;
 mod pattern;
 mod single;
+mod speed;
 mod vault;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -125,6 +126,11 @@ fn main() {
         // Closing the window while keys exist only in memory (the vault file can't be written):
         // the window stays, and says so. "Close anyway" is the user's to press (`close_anyway`).
         .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Focused(focused) = event {
+                if let Some(engine) = window.try_state::<engine::Engine>() {
+                    engine.set_focus(*focused);
+                }
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let app = window.app_handle();
                 if UNSAVED_KEY.load(Ordering::SeqCst) {
