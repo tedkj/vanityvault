@@ -118,7 +118,7 @@
               {#if d.card.tuning}
                 <b class="c">{d.card.measuring ? 'Measuring speed' : 'Preparing the second build'}</b>
                 <span>
-                  {d.card.changed === 'driver' ? 'The driver is new since the last time. ' : d.card.changed === 'card' ? 'This card is new on this PC. ' : ''}Timing runs during a hunt. Keep VanityVault in focus and pause other GPU work while it measures. Switching windows restarts timing when you return. Your hunt continues.
+                  {d.card.changed === 'driver' ? 'The driver is new since the last time. ' : d.card.changed === 'card' ? 'This card is new on this PC. ' : ''}Timing runs during a hunt. Keep VanityVault in focus and pause other GPU work while it measures. Switching windows restarts timing when you return. After two minutes without a result it carries on in the background. Your hunt continues.
                 </span>
               {:else if t && t.stock_rate > 0}
                 <b>

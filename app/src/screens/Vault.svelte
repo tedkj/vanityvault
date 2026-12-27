@@ -518,7 +518,7 @@
 
   <div class="over">
     <div class="label">Vault recovery key</div>
-    <p>Lost the one you wrote down, or someone else may have seen it? Make a new one, and the old one stops working.</p>
+    <p>Lost the one you wrote down, or someone else may have seen it? Make a new one. The old one then only opens copies of the vault file from before.</p>
     <button class="btn sm" onclick={() => (renewing = true)}>New recovery key</button>
   </div>
   <div class="over">

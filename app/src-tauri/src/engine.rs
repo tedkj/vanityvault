@@ -162,6 +162,8 @@ pub struct Card {
     tuning: bool,
     /// Actual on-card timing, after driver setup. Focus matters during this phase.
     measuring: bool,
+    /// The timing has waited long enough for the window's focus and carries on without it.
+    background: bool,
     driver: String,
     /// "nvidia", "amd", "intel" or empty.
     vendor: &'static str,
@@ -293,7 +295,7 @@ fn open_card(app: &AppHandle) -> Result<(Gpu, Card), String> {
         if let Ok(path) = tune_file(app) {
             g.tune(path);
         }
-        let now = Card { state: "ready", name: g.name.clone(), note: g.note(), tuning: g.tuning(), measuring: g.measuring(), driver: g.driver.clone(), vendor: g.vendor, changed: g.changed };
+        let now = Card { state: "ready", name: g.name.clone(), note: g.note(), tuning: g.tuning(), measuring: g.measuring(), background: g.background(), driver: g.driver.clone(), vendor: g.vendor, changed: g.changed };
         g.take_note();
         Ok((g, now))
     }))
@@ -718,6 +720,7 @@ impl Hunt {
                     c.note = note;
                     c.tuning = gpu.tuning();
                     c.measuring = gpu.measuring();
+                    c.background = gpu.background();
                     c.clone()
                 };
                 let _ = self.app.emit("engine-about", about_now(now));

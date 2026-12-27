@@ -72,7 +72,7 @@ export const FAQ: Faq = [
       {
         q: 'Why keep VanityVault in focus during GPU timing?',
         a: [
-          'Switching windows or running a game or render can affect the speed. During the first hunt or a retune, switching windows restarts timing when you return. Your hunt carries on.',
+          'Switching windows or running a game or render can affect the speed. During the first hunt or a retune, switching windows restarts timing when you return. If there is no result after two minutes, the app carries on timing in the background: the two builds take turns, so other work slows both of them about equally. Your hunt never stops for this.',
           'To share a speed, stop the hunt and choose Benchmark GPU in the Engine window. Keep VanityVault in front for 5 seconds of warmup and 15 seconds of measurement. Leaving the window discards the test and lets you retry.',
           'The benchmark uses Maximum with a fixed pattern and no list. It saves no keys and leaves your normal GPU profile unchanged. Only a fresh result can be shared. You see the exact message before you decide whether to send it.',
         ],
@@ -132,8 +132,8 @@ export const FAQ: Faq = [
       {
         q: 'I lost my recovery key, or someone saw it. What now?',
         a: [
-          'Make a new one: at the bottom of the Vault for your vault recovery key, or under Account in the Backup tab for your VanityCloud recovery key. It takes the password that goes with it, and the old key stops working right away.',
-          'A copy of the vault file from before that still opens with the old key. If someone may have both the old key and such a copy, make a new vault and move your funds to fresh keys.',
+          'Make a new one: at the bottom of the Vault for your vault recovery key, or under Account in the Backup tab for your VanityCloud recovery key. It takes the password that goes with it. The old key then no longer opens the vault you use now, or no longer works for your VanityCloud account.',
+          'Copies of the vault file from before that still open with the old vault recovery key, so keep it if you have a copy you may need. If someone else may have both the old key and such a copy, make a new vault and move your funds to fresh keys.',
         ],
       },
       {

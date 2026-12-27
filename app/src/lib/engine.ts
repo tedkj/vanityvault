@@ -20,8 +20,9 @@ export type Hit = Entry & { hunt: number; saved: boolean; waiting: boolean; erro
 export type Estimate = { mean: number; words: number; listMean: number; soon: number };
 // The graphics card: 'starting' while it is set up and checked, 'restarting' while that is done again after its driver failed, 'ready' when hunts use it, 'none' when this PC hunts on the processor.
 // `note` is a few words about the card's tuning ("tuned +18%"), or empty. `tuning` is true while the engine is finding the card's fastest build.
+// `measuring` is the part where the window's focus matters. `background`: it has waited two minutes for that and carries on without.
 // `driver` is the card's driver version, `vendor` its maker, and `changed` says what is new since the card was last timed on this PC.
-export type Card = { state: 'starting' | 'restarting' | 'ready' | 'none'; name: string; note: string; tuning: boolean; measuring?: boolean; driver: string; vendor: '' | 'nvidia' | 'amd' | 'intel'; changed: '' | 'driver' | 'card' };
+export type Card = { state: 'starting' | 'restarting' | 'ready' | 'none'; name: string; note: string; tuning: boolean; measuring?: boolean; background?: boolean; driver: string; vendor: '' | 'nvidia' | 'amd' | 'intel'; changed: '' | 'driver' | 'card' };
 export type BenchmarkEvent =
   | { phase: 'warmup' | 'measuring'; remaining: number }
   | { phase: 'done'; rate: number }

@@ -405,6 +405,7 @@
         gpu={onGpu}
         gpuBusy={!onGpu && (about.card.state === 'starting' || about.card.state === 'restarting')}
         gpuTuning={onGpu && !!about.card.measuring}
+        gpuBackground={!!about.card.background}
         gpuVendor={onGpu ? about.card.vendor : ''}
         gpuChanged={about.card.changed}
         cpuVendor={/intel/i.test(about.cpu) ? 'intel' : /amd/i.test(about.cpu) ? 'amd' : ''}

@@ -32,8 +32,8 @@ To double-check your download, run this in PowerShell. The hash should match the
 page, and the signature should say `Valid`:
 
 ```powershell
-Get-FileHash .\VanityVault_0.4.1_x64-setup.exe
-Get-AuthenticodeSignature .\VanityVault_0.4.1_x64-setup.exe | Format-List
+Get-FileHash .\VanityVault_0.4.2_x64-setup.exe
+Get-AuthenticodeSignature .\VanityVault_0.4.2_x64-setup.exe | Format-List
 ```
 
 ## How your keys stay safe
@@ -101,7 +101,8 @@ Get-AuthenticodeSignature .\VanityVault_0.4.1_x64-setup.exe | Format-List
 - **A recovery key can be replaced.** If one is lost or seen by someone else, the Vault and the
   Backup tab each make a new one, for the password that goes with it (`renew_recovery` in `vault.rs`
   and `backup.rs`). The old one stops working on the vault file and the account as they are from
-  then on, with the same limit as above: a copy of the vault file from before still opens with it. If you
+  then on, with the same limit as above: a copy of the vault file from before still opens with it, so keep it
+  if you may need such a copy. If you
   open the same vault file on more than one PC through a sync tool, close it on the others first:
   a save from one that has not seen the change could bring the old recovery key back.
 - **The graphics driver sees the keys it makes.** The card and its driver handle every key of a
@@ -178,7 +179,10 @@ and verification. Neither changes the card's clocks, voltage or power limits.
 If you switch during a timing comparison, the app starts the measurements again for both builds.
 Keep VanityVault in focus while it measures the GPU during the first hunt or a retune.
 If you switch windows, the hunt continues. Timing starts over when you return, even if the
-switch happened entirely within a single GPU batch.
+switch happened entirely within a single GPU batch. After two minutes of timing without a result,
+the app stops waiting for focus and finishes in the background, so a hunt you start and leave alone
+still gets the faster build. The two builds take turns batch by batch, so other work slows both
+about equally (`Attention` in `gpu.rs`).
 
 Which build of the key program is fastest depends on the card. NVIDIA's compiler can be held to 128
 registers a thread: measured, that is 26% faster on an RTX 2060 SUPER and 4% on an RTX 5080. So the
@@ -244,8 +248,8 @@ You can check a download before you run anything. First, that GitHub built the u
 this code, with the [GitHub CLI](https://cli.github.com):
 
 ```sh
-gh attestation verify VanityVault_0.4.1_x64-setup_unsigned.exe --repo tedkj/vanityvault \
-  --signer-workflow tedkj/vanityvault/.github/workflows/build.yml --source-ref refs/tags/v0.4.1
+gh attestation verify VanityVault_0.4.2_x64-setup_unsigned.exe --repo tedkj/vanityvault \
+  --signer-workflow tedkj/vanityvault/.github/workflows/build.yml --source-ref refs/tags/v0.4.2
 ```
 
 Then, that the signed file is that same file with only a signature added. Windows can show that:
@@ -254,11 +258,11 @@ the signature, the header's checksum and the header entry that points to the sig
 PowerShell 7 doesn't have this command.
 
 ```powershell
-(Get-AppLockerFileInformation .\VanityVault_0.4.1_x64-setup_unsigned.exe).Hash
-(Get-AppLockerFileInformation .\VanityVault_0.4.1_x64-setup.exe).Hash
+(Get-AppLockerFileInformation .\VanityVault_0.4.2_x64-setup_unsigned.exe).Hash
+(Get-AppLockerFileInformation .\VanityVault_0.4.2_x64-setup.exe).Hash
 ```
 
-The same two steps work for the portable exe (against `VanityVault_0.4.1_unsigned.exe`), and
+The same two steps work for the portable exe (against `VanityVault_0.4.2_unsigned.exe`), and
 after installing, for `VanityVault.exe` and `uninstall.exe` in
 `%LOCALAPPDATA%\Programs\VanityVault`.
 
@@ -309,7 +313,7 @@ use simulated replies to check how the Backup and Vault screens handle delayed o
 ```sh
 cd app
 npm ci
-node --test test/cloud.test.mjs
+node --test "test/*.test.mjs"
 npm run check
 npm run build
 cd src-tauri

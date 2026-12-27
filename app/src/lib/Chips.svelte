@@ -10,6 +10,7 @@
     gpu,
     gpuBusy,
     gpuTuning = false,
+    gpuBackground = false,
     gpuBadge = '',
     gpuVendor = '',
     cpuVendor = '',
@@ -21,6 +22,7 @@
     gpu: boolean;
     gpuBusy: boolean;
     gpuTuning?: boolean;
+    gpuBackground?: boolean;
     gpuBadge?: string;
     gpuVendor?: Maker;
     cpuVendor?: Maker;
@@ -94,7 +96,7 @@
     {#if gpuTuning}
       <div class="tune">
         <span class="label"><i></i>Tuning</span>
-        {gpuChanged === 'driver' ? 'New driver · ' : gpuChanged === 'card' ? 'New card · ' : ''}Keep this window in focus
+        {gpuChanged === 'driver' ? 'New driver · ' : gpuChanged === 'card' ? 'New card · ' : ''}{gpuBackground ? 'Timing in the background' : 'Keep this window in focus'}
       </div>
     {/if}
     <div class="art" class:windy={hottest > 0.55} class:shaking={hottest > 0.7} style:--shake="{Math.max(0, hottest - 0.7) * 5}px">

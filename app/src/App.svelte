@@ -328,12 +328,15 @@
           {#if about.card.tuning}
             <div class="timing" role="status">
               {#if huntLive && about.card.measuring}
-                {#if focused}
+                {#if about.card.background}
+                  <strong>Measuring GPU speed</strong>
+                  This carries on in the background. You can use other windows.
+                {:else if focused}
                   <strong>Measuring GPU speed</strong>
                   Keep this window in focus. Pause other GPU work.
                 {:else}
                   <strong>Timing paused</strong>
-                  Return to restart timing. Your hunt continues.
+                  Come back to restart it, or leave it: within two minutes it carries on in the background. Your hunt continues.
                 {/if}
               {:else}
                 Keep this window in focus when GPU timing starts.

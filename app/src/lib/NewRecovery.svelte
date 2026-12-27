@@ -33,13 +33,13 @@
   <div class="sheet" role="dialog" aria-modal="true" use:trap aria-labelledby="renew-t">
     <span class="kt {kind}">{kind === 'vault' ? 'Vault' : 'VanityCloud'} recovery key</span>
     <h2 id="renew-t">Make a new {name} recovery key?</h2>
-    <p>For when the old one is lost, or someone else may have seen it. The new key is shown once, and the old one stops working right away.</p>
+    <p>For when the old one is lost, or someone else may have seen it. The new key is shown once.</p>
     <p>
       {#if kind === 'vault'}
-        A copy of the vault file made before now still opens with the old key. If someone may have both, make a new vault and move your funds to
-        fresh keys.
+        The old key will no longer open this vault, but it still opens any copy of the vault file made before now. Keep it if you may need such a
+        copy. If someone else may have both, make a new vault and move your funds to fresh keys.
       {:else}
-        Your password and the keys in your backup stay as they are.
+        The old key stops working right away. Your password and the keys in your backup stay as they are.
       {/if}
     </p>
     <input class="in" type="password" bind:value={password} placeholder="{kind === 'vault' ? 'Vault' : 'VanityCloud'} password" use:focus onkeydown={(e) => e.key === 'Enter' && make()} />

@@ -130,6 +130,9 @@ const BEST_SECS: f64 = 30.0;
 const TUNE_WARM_SECS: f64 = 5.0;
 /// The second build must be this much faster to replace the first.
 const TUNE_GAIN: f64 = 1.03;
+/// Timing asks for the window's focus for this long. After that it carries on in the background,
+/// so a hunt started and left alone does not spend the night on the slower build.
+const FOCUS_SECS: f64 = 120.0;
 
 /// What the timing of one card came to. `tune.json` holds one of these per card, driver and app
 /// version.
@@ -193,6 +196,42 @@ impl Lap {
     }
 }
 
+/// Which batches count while the card is timed. With the window in focus the numbers are at their
+/// best, so that is asked for first. After FOCUS_SECS of timing without an answer they count
+/// wherever the focus is: the builds take turns batch by batch, so what slows one slows both.
+#[derive(Default)]
+struct Attention {
+    /// The stretch of focus the laps so far belong to.
+    token: Option<u64>,
+    waited: f64,
+}
+
+impl Attention {
+    fn anywhere(&self) -> bool {
+        self.waited >= FOCUS_SECS
+    }
+
+    /// Before a batch. True when the laps so far belong to another stretch and have to go. Laps
+    /// timed in focus stay good when the wait runs out.
+    fn begin(&mut self, focus: Option<u64>) -> bool {
+        let now = if self.anywhere() { self.token.or(Some(0)) } else { focus };
+        let restart = now != self.token;
+        self.token = now;
+        restart
+    }
+
+    /// After it. True when the batch counts. The focus token changes on every interruption, so a
+    /// brief switch away and back within one batch shows too.
+    fn end(&mut self, focus: Option<u64>, secs: f64) -> bool {
+        let counts = self.token.is_some() && (self.anywhere() || focus == self.token);
+        if !counts {
+            self.token = None;
+        }
+        self.waited += secs;
+        counts
+    }
+}
+
 /// Both entry points are compiled together, so switching never rebuilds the program.
 struct Grind {
     desktop: Kernel,
@@ -236,7 +275,7 @@ pub struct Gpu {
     span: Lap,
     profile: Profile,
     last_batch: Option<(usize, Duration)>,
-    timing_focus: Option<u64>,
+    attention: Attention,
     tune: Tune,
     /// Where the answer is remembered, once the engine has been told.
     record: Option<PathBuf>,
@@ -360,7 +399,7 @@ impl Gpu {
             span: Lap::default(),
             profile: Profile::default(),
             last_batch: None,
-            timing_focus: None,
+            attention: Attention::default(),
             tune: Tune::Off,
             record: None,
             note: String::new(),
@@ -463,6 +502,11 @@ impl Gpu {
 
     pub fn measuring(&self) -> bool {
         matches!(self.tune, Tune::Clocking { .. } | Tune::Timing { .. })
+    }
+
+    /// Timing no longer waits for the window's focus.
+    pub fn background(&self) -> bool {
+        self.measuring() && self.attention.anywhere()
     }
 
     pub fn active_build(&self) -> &'static str {
@@ -805,30 +849,33 @@ impl Gpu {
         self.hunt_batch(|| Some(0))
     }
 
-    /// The focus generation changes on every interruption, including a brief
-    /// switch away and back during a single batch. A hunt always keeps its work.
+    /// `focus` is the window's current stretch of focus, or None without it. It only decides
+    /// which batches count for the timing (`Attention`). A hunt always keeps its work.
     pub fn hunt_batch(&mut self, focus: impl Fn() -> Option<u64>) -> Result<(u64, Vec<Seed>), Trouble> {
         self.tune_step();
-        let before = focus();
-        if self.measuring() && before != self.timing_focus {
+        let measuring = self.measuring();
+        if measuring && self.attention.begin(focus()) {
             self.reset_measurement();
-            self.timing_focus = before;
         }
-        let alt_turn = before.is_some() && matches!(&self.tune, Tune::Timing { turn, .. } if turn % 2 == 1);
+        let alt_turn = measuring && self.attention.token.is_some() && matches!(&self.tune, Tune::Timing { turn, .. } if turn % 2 == 1);
         let t0 = Instant::now();
         let items = self.items;
         let (made, seeds) = self.execute(self.profile, items, alt_turn)?;
         let took = t0.elapsed();
         self.last_batch = Some((items, took));
-        let uninterrupted = before.is_some() && before == focus();
-        if self.measuring() && !uninterrupted {
+        let waiting = !self.attention.anywhere();
+        let counts = measuring && self.attention.end(focus(), took.as_secs_f64());
+        if measuring && !counts {
             self.reset_measurement();
-            self.timing_focus = None;
+        }
+        if waiting && self.background() {
+            // The window says so.
+            self.say("measuring speed".into());
         }
         match &mut self.tune {
             // Let the new size settle after switching, then hold it fixed
             // while the two builds take turns.
-            Tune::Timing { stock, other, turn, .. } if uninterrupted && self.steady >= 4 => {
+            Tune::Timing { stock, other, turn, .. } if counts && self.steady >= 4 => {
                 let lap = if alt_turn { other } else { stock };
                 if lap.begun {
                     lap.keys += made;
@@ -841,7 +888,7 @@ impl Gpu {
                 self.warm += took.as_secs_f64();
                 let settled = self.warm >= TUNE_WARM_SECS && self.steady >= 4;
                 match &mut *state {
-                    Tune::Clocking { lap } if settled && uninterrupted => {
+                    Tune::Clocking { lap } if settled && counts => {
                         lap.keys += made;
                         lap.secs += took.as_secs_f64();
                     }
@@ -864,7 +911,7 @@ impl Gpu {
                 }
             }
         }
-        if uninterrupted {
+        if counts {
             self.tune_finish();
         }
         if self.span.secs >= BEST_SECS {
@@ -1007,6 +1054,47 @@ mod tests {
     use super::*;
     use crate::list::Words;
     use crate::pattern::ALPHABET;
+
+    #[test]
+    fn timing_waits_two_minutes_for_focus_and_then_carries_on_without_it() {
+        let mut a = Attention::default();
+        // In focus: every batch counts, and nothing measured is thrown away.
+        assert!(a.begin(Some(2)));
+        assert!(a.end(Some(2), 1.0));
+        assert!(!a.begin(Some(2)));
+        // Away and back within one batch: that batch is out, and the laps start over.
+        assert!(!a.end(Some(4), 1.0));
+        assert!(a.begin(Some(4)));
+        assert!(a.end(Some(4), 1.0));
+        // In the background nothing counts, up to the very last second of the wait.
+        while a.waited < FOCUS_SECS - 1.0 {
+            a.begin(None);
+            assert!(!a.end(None, 1.0));
+        }
+        assert!(!a.anywhere());
+        a.begin(None);
+        assert!(!a.end(None, 1.0));
+        // From there every batch counts, and coming and going restarts nothing.
+        assert!(a.anywhere());
+        assert!(a.begin(None));
+        assert!(a.end(None, 1.0));
+        for focus in [Some(6), None, Some(8)] {
+            assert!(!a.begin(focus));
+            assert!(a.end(None, 1.0));
+        }
+    }
+
+    #[test]
+    fn laps_timed_in_focus_survive_the_end_of_the_wait() {
+        let mut a = Attention { token: None, waited: FOCUS_SECS - 2.0 };
+        assert!(a.begin(Some(2)));
+        assert!(a.end(Some(2), 1.0));
+        assert!(!a.begin(Some(2)));
+        assert!(a.end(Some(2), 1.0));
+        assert!(a.anywhere());
+        assert!(!a.begin(None));
+        assert!(a.end(None, 1.0));
+    }
 
     #[test]
     fn benchmark_counts_only_complete_measured_batches_and_actual_seconds() {
@@ -1367,7 +1455,8 @@ mod tests {
         let mut switched = false;
         while remembered(&path).is_empty() {
             assert!(t0.elapsed().as_secs() < 1200, "the card was never tuned");
-            fits(gpu.batch().unwrap().1);
+            // Once the wait for focus is over, the builds are timed without it.
+            fits(if switched { gpu.hunt_batch(|| None) } else { gpu.batch() }.unwrap().1);
             if !switched && matches!(gpu.tune, Tune::Timing { turn, .. } if turn >= 4) {
                 // Lose and regain focus entirely within one batch. The hunt
                 // still returns its matches, but neither timing sample survives.
@@ -1389,6 +1478,9 @@ mod tests {
                 assert_eq!(gpu.steady, 0);
                 let Tune::Timing { stock, other, turn, .. } = &gpu.tune else { panic!("lost the compiled build") };
                 assert_eq!((stock.keys, other.keys, *turn), (0, 0, 0));
+                assert!(!gpu.background());
+                gpu.attention = Attention { token: None, waited: FOCUS_SECS };
+                assert!(gpu.background());
                 switched = true;
             }
         }
