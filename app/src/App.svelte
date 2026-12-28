@@ -15,12 +15,13 @@
   import SaveKey from './lib/SaveKey.svelte';
   import { trap } from './lib/focus';
   import { cloud, newKey, sync, load, reset, backupSession } from './lib/cloud.svelte';
+  import { live, starting, confirmed, over } from './lib/live.svelte';
 
   type Tab = 'hunt' | 'vault' | 'backup' | 'faq' | 'about';
   let tab = $state<Tab>('hunt');
   let status = $state<Status | null>(null);
   let entries = $state<Entry[]>([]);
-  let about = $state<About>({ threads: 0, cpu: '', card: { state: 'starting', name: '', note: '', tuning: false, driver: '', vendor: '', changed: '' } });
+  let about = $state<About>({ threads: 0, cpu: '', card: { state: 'starting', name: '', note: '', tuning: false, driver: '', vendor: '', changed: '', build: '' } });
   // The Engine window, and whether the question about sharing the card's speed is still open.
   let engineOpen = $state(false);
   let focused = $state(document.hasFocus());
@@ -215,12 +216,10 @@
   );
 
   // A hunt carries on when the vault locks, so the lock screen can say that one is running.
-  let huntLive = $state(false);
-  let currentHunt = 0;
-  let completed = false;
+  const huntLive = $derived(live.running);
   function onStarting(id: number) {
-    currentHunt = id;
-    completed = huntDone = huntLive = false;
+    starting(id);
+    huntDone = false;
   }
   let huntErr = $state('');
   // In the cold months a click on the card's name says what else it is good for.
@@ -236,17 +235,14 @@
   // A hunt found what it was after while the vault was locked: the lock screen says so.
   let huntDone = $state(false);
   $effect(() => {
-    let last = 0;
     let writeErrAt = 0;
     const offTick = engine.onTick((t) => {
-      if (t.hunt !== currentHunt) return;
-      last = Date.now();
-      if (!completed) huntLive = true;
+      if (t.hunt !== live.hunt) return;
+      confirmed(t.hunt);
       // Said for ten seconds after the last failed write, and not after a later one worked.
-      if (t.vaultError) ((writeErr = t.vaultError), (writeErrAt = last));
-      else if (writeErr && last - writeErrAt > 10_000) writeErr = '';
+      if (t.vaultError) ((writeErr = t.vaultError), (writeErrAt = Date.now()));
+      else if (writeErr && Date.now() - writeErrAt > 10_000) writeErr = '';
     });
-    const over = () => (huntLive = false);
     // A find that could not be put away is said on the lock screen too, where the hunt's own
     // screen is out of sight.
     // One that is only waiting for its next chance is said like any failed write: for a while.
@@ -259,10 +255,7 @@
       else if (!h.saved) huntErr = h.error;
     };
     const done = ({ hunt }: { hunt: number }) => {
-      if (hunt !== currentHunt) return;
-      completed = true;
-      over();
-      if (status !== 'open') huntDone = true;
+      if (over(hunt) && status !== 'open') huntDone = true;
     };
     const offHit = engine.onHit((h) => {
       done(h);
@@ -271,13 +264,8 @@
     // Errors concern real keys even if a newer hunt has since started.
     const offFind = engine.onFind(unsaved);
     const offEnd = engine.onEnd(done);
-    const offOver = engine.onOver((id) => {
-      if (id !== currentHunt) return;
-      completed = true;
-      over();
-    });
-    const timer = window.setInterval(() => huntLive && Date.now() - last > 2000 && over(), 1000);
-    return () => (offTick(), offHit(), offFind(), offEnd(), offOver(), clearInterval(timer));
+    const offOver = engine.onOver(over);
+    return () => (offTick(), offHit(), offFind(), offEnd(), offOver());
   });
 </script>
 
@@ -366,7 +354,7 @@
     </nav>
 
     <main bind:this={mainEl}>
-      <div class="pane" class:show={tab === 'hunt'}><Hunt {about} {entries} {onStarting} onOpenVault={() => (tab = 'vault')} /></div>
+      <div class="pane" class:show={tab === 'hunt'}><Hunt {about} {entries} {onStarting} onStarted={confirmed} onOpenVault={() => (tab = 'vault')} /></div>
       {#if status === 'open'}
         {#if tab === 'vault'}<div class="pane show"><Vault {entries} onHunt={() => (tab = 'hunt')} onBackup={() => (tab = 'backup')} onChanged={refresh} onDeleted={deleted} /></div>{/if}
         {#if tab === 'backup'}<div class="pane show"><Backup {entries} onOpenVault={() => (tab = 'vault')} onAuto={autoBackup} /></div>{/if}

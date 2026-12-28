@@ -164,6 +164,7 @@ fn main() {
             engine::engine_benchmark,
             engine::engine_cancel_benchmark,
             engine::engine_share,
+            engine::engine_keep_private,
             engine::engine_touch,
             engine::hunt_estimate,
             engine::hunt_start,

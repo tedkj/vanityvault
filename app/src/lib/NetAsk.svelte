@@ -65,6 +65,7 @@
     choice: 'The GPU build used for this test.',
     benchmark_version: 'The test method. Version 1 uses Maximum, a fixed pattern and no hunt list.',
     benchmark_rate: 'Average keys per second over 15 seconds after 5 seconds of warmup.',
+    run: 'A random number for this one run, so a score that is sent twice is stored once. The next run gets a new one.',
   };
 
   function answer(ok: boolean) {

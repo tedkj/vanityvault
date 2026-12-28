@@ -32,8 +32,8 @@ To double-check your download, run this in PowerShell. The hash should match the
 page, and the signature should say `Valid`:
 
 ```powershell
-Get-FileHash .\VanityVault_0.4.2_x64-setup.exe
-Get-AuthenticodeSignature .\VanityVault_0.4.2_x64-setup.exe | Format-List
+Get-FileHash .\VanityVault_0.4.3_x64-setup.exe
+Get-AuthenticodeSignature .\VanityVault_0.4.3_x64-setup.exe | Format-List
 ```
 
 ## How your keys stay safe
@@ -181,8 +181,10 @@ Keep VanityVault in focus while it measures the GPU during the first hunt or a r
 If you switch windows, the hunt continues. Timing starts over when you return, even if the
 switch happened entirely within a single GPU batch. After two minutes of timing without a result,
 the app stops waiting for focus and finishes in the background, so a hunt you start and leave alone
-still gets the faster build. The two builds take turns batch by batch, so other work slows both
-about equally (`Attention` in `gpu.rs`).
+still gets the faster build. The two builds take turns, in an order that a load with a steady beat
+does not line up with, so other work slows both about equally. On a card whose load keeps changing,
+the batch size never settles by itself: after 30 seconds of waiting for that, the app takes a middle
+size and holds it for both builds (`Attention` and `Pace` in `gpu.rs`).
 
 Which build of the key program is fastest depends on the card. NVIDIA's compiler can be held to 128
 registers a thread: measured, that is 26% faster on an RTX 2060 SUPER and 4% on an RTX 5080. So the
@@ -206,16 +208,19 @@ itself. Both builds are the same source, `kernel/grind.cl`; only the compiler op
   cancelling discards the run. No keys are saved. Your usual profile and hunt records stay intact.
 - **Sharing is optional.** The last benchmark is displayed separately from tuning and hunt speeds.
   Only a fresh result can be shared. The Send window shows the exact payload before approval.
-  It contains the card, driver, app version, GPU build, benchmark version and measured keys per
-  second. No account is required. The existing `speed` endpoint stores versioned submissions in
-  `speed_benchmarks`. Older clients continue to write to `speeds`. Apply migration
-  `0005_speed_benchmarks.sql` before deploying the updated Worker. Publish results by benchmark
-  version, keeping legacy hunt speeds separate.
+  It contains the card, driver, app version, GPU build, benchmark version, measured keys per
+  second and a random number made for that one run. No account is required. If the server's answer
+  gets lost, the app says the score may have been shared, and sending it again is safe: the random
+  number lets the server store one run once. The existing `speed` endpoint stores versioned
+  submissions in `speed_benchmarks`. Older clients continue to write to `speeds`. Apply migrations
+  `0005_speed_benchmarks.sql` and `0006_benchmark_runs.sql` before deploying the updated Worker.
+  Publish results by benchmark version, keeping legacy hunt speeds separate.
 
 - **When the driver fails in the middle of a hunt,** the hunt carries on with the processor while the
   app sets the card up again, with the same checks as at startup, and then moves back. After five
   failures within an hour, or one report that isn't true, it leaves the card alone until the next
-  start (`on_card` in `engine.rs`).
+  start (`on_card` in `engine.rs`). A benchmark that meets such a failure ends without a result, and
+  the card is treated the same way (`retire`).
 - **A running hunt keeps the PC from going to sleep.** The screen can still turn off.
 
 ## Start from a clean PC
@@ -248,8 +253,8 @@ You can check a download before you run anything. First, that GitHub built the u
 this code, with the [GitHub CLI](https://cli.github.com):
 
 ```sh
-gh attestation verify VanityVault_0.4.2_x64-setup_unsigned.exe --repo tedkj/vanityvault \
-  --signer-workflow tedkj/vanityvault/.github/workflows/build.yml --source-ref refs/tags/v0.4.2
+gh attestation verify VanityVault_0.4.3_x64-setup_unsigned.exe --repo tedkj/vanityvault \
+  --signer-workflow tedkj/vanityvault/.github/workflows/build.yml --source-ref refs/tags/v0.4.3
 ```
 
 Then, that the signed file is that same file with only a signature added. Windows can show that:
@@ -258,11 +263,11 @@ the signature, the header's checksum and the header entry that points to the sig
 PowerShell 7 doesn't have this command.
 
 ```powershell
-(Get-AppLockerFileInformation .\VanityVault_0.4.2_x64-setup_unsigned.exe).Hash
-(Get-AppLockerFileInformation .\VanityVault_0.4.2_x64-setup.exe).Hash
+(Get-AppLockerFileInformation .\VanityVault_0.4.3_x64-setup_unsigned.exe).Hash
+(Get-AppLockerFileInformation .\VanityVault_0.4.3_x64-setup.exe).Hash
 ```
 
-The same two steps work for the portable exe (against `VanityVault_0.4.2_unsigned.exe`), and
+The same two steps work for the portable exe (against `VanityVault_0.4.3_unsigned.exe`), and
 after installing, for `VanityVault.exe` and `uninstall.exe` in
 `%LOCALAPPDATA%\Programs\VanityVault`.
 
@@ -318,7 +323,8 @@ npm run check
 npm run build
 cd src-tauri
 cargo test --release --locked
-cargo test --release --locked gpu::tests:: -- --ignored   # requires a graphics card
+# These need a graphics card with nothing else to do. One at a time: they measure it.
+cargo test --release --locked gpu::tests::card_ -- --ignored --nocapture --test-threads=1
 cd ../../api
 npm ci
 node test/run.mjs

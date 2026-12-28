@@ -1323,17 +1323,27 @@ impl Vault {
         }
     }
 
-    /// Adds several keys with one write of the file. Keys already in the vault are passed over.
-    /// Returns how many were new.
+    /// Adds several keys with one write of the file, for a restore from the backup. Keys already
+    /// in the vault are passed over. Returns how many were new.
+    ///
+    /// Ok means every one of these keys is in the file. If the write fails, the new ones are taken
+    /// out again: the backup still has them, and trying once more adds, writes and counts them
+    /// from the start. A key that was already here but still waited for a write is written too.
     pub fn add_many(&mut self, entries: Vec<Entry>) -> Result<usize, String> {
         let path = self.path.clone();
         let o = self.open.as_mut().ok_or("The vault is locked.")?;
+        // New keys go last in both lists, so the old lengths are the way back.
+        let (live, filed) = (o.entries.len(), o.file.entries.len());
         let mut added = 0;
         for entry in entries {
             added += usize::from(Self::put(o, entry));
         }
-        if added > 0 {
-            Self::save(&path, &self.seen, o)?;
+        if added > 0 || o.unsaved > 0 {
+            if let Err(e) = Self::commit(&path, &self.seen, o) {
+                o.entries.truncate(live);
+                o.file.entries.truncate(filed);
+                return Err(e);
+            }
         }
         Ok(added)
     }
@@ -2041,6 +2051,49 @@ mod tests {
         assert_eq!(v.unlock(PW).unwrap(), Opened::Open);
         assert_eq!(v.list().len(), 2);
         assert!(v.local_only().is_empty());
+    }
+
+    /// A restore that could not be written is not a restore, however often it is tried, and the
+    /// one that works counts and writes every key.
+    #[test]
+    fn a_restore_is_only_done_once_it_is_in_the_file() {
+        let s = Scratch::new("failed-restore");
+        let mut v = s.vault();
+        v.create(PW, FAST).unwrap();
+        v.add(entry(1)).unwrap();
+        let on_disk = || {
+            let mut other = Vault::new(s.0.join("vault.json"));
+            other.unlock(PW).unwrap();
+            other.list().len()
+        };
+        let tmp = s.0.join("vault.tmp");
+        fs::create_dir(&tmp).unwrap();
+        for _ in 0..2 {
+            assert!(v.add_many(vec![entry(1), entry(2), entry(3)]).is_err());
+            assert_eq!(v.list().len(), 1);
+            assert!(!v.unwritten());
+        }
+        // A find that waits for a write is not taken out with them, and does not count as saved
+        // either: restoring that same key fails too, until the file can be written.
+        assert!(v.add(entry(4)).is_err());
+        assert!(v.add_many(vec![entry(2), entry(4)]).is_err());
+        assert!(v.add_many(vec![entry(4)]).is_err());
+        assert_eq!(v.list().len(), 2);
+        assert!(v.unwritten());
+        fs::remove_dir(&tmp).unwrap();
+        assert_eq!(on_disk(), 1);
+        assert_eq!(v.add_many(vec![entry(4)]).unwrap(), 0);
+        assert!(!v.unwritten());
+        assert_eq!(on_disk(), 2);
+        assert_eq!(v.add_many(vec![entry(1), entry(2), entry(3)]).unwrap(), 2);
+        assert_eq!(on_disk(), 4);
+        // Nothing new and nothing waiting: nothing is written.
+        let bytes = fs::read(s.0.join("vault.json")).unwrap();
+        assert_eq!(v.add_many(vec![entry(2)]).unwrap(), 0);
+        assert_eq!(fs::read(s.0.join("vault.json")).unwrap(), bytes);
+        v.lock().unwrap();
+        assert_eq!(v.unlock(PW).unwrap(), Opened::Open);
+        assert_eq!(v.list().len(), 4);
     }
 
     #[test]

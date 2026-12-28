@@ -155,7 +155,7 @@ export const FAQ: Faq = [
         q: 'Can I get my keys on another PC?',
         a: [
           'Yes, with VanityCloud, the free and optional online backup. Install VanityVault on the other PC, make a vault there, sign in under Backup with your VanityCloud username and VanityCloud password (or VanityCloud recovery key), and restore.',
-          'New finds aren’t uploaded by themselves unless you turn on “Back up missing keys automatically” in the Backup tab, which sends every key the backup lacks, older ones included; otherwise, back up again after you find something. Your VanityCloud password and VanityCloud recovery key are separate from your vault password and vault recovery key, so one never opens the other.',
+          'New finds aren’t uploaded by themselves unless you turn on “Back up missing keys automatically” in the Backup tab. That sends the keys the backup lacks, older ones included, for as long as they fit in the 1,000 an account holds. It leaves out keys you removed from VanityCloud on this PC: back one up yourself in the Vault, and it counts again. Without automatic backup, back up again after you find something. Your VanityCloud password and VanityCloud recovery key are separate from your vault password and vault recovery key, so one never opens the other.',
         ],
       },
       {

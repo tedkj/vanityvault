@@ -106,3 +106,21 @@ test('a restore finishing after lock cannot refresh the new vault', async () => 
   assert.equal(refreshed, false);
   assert.equal(cloud.note, '');
 });
+
+test('a restore that was not written is an error each time, and only the one that was gives the count', async () => {
+  const { cloud, engine, restore } = await setup();
+  let refreshed = 0;
+  let writable = false;
+  engine.backupRestore = async () => { if (!writable) throw 'Could not save the vault file: access denied'; return 2; };
+  for (let i = 0; i < 2; i++) {
+    assert.equal(await restore(['one', 'two'], () => refreshed++), false);
+    assert.match(cloud.err, /Could not save the vault file/);
+    assert.equal(cloud.note, '');
+  }
+  assert.equal(refreshed, 0);
+  writable = true;
+  assert.equal(await restore(['one', 'two'], () => refreshed++), true);
+  assert.equal(cloud.note, '2 keys restored to the vault on this PC.');
+  assert.equal(cloud.err, '');
+  assert.equal(refreshed, 1);
+});

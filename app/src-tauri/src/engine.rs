@@ -21,8 +21,8 @@ use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager, State};
 use zeroize::Zeroizing;
 
-use crate::backup::SharedBackup;
-use crate::gpu::{self, Gpu, Trouble, Tuned};
+use crate::backup::{SharedBackup, WireError};
+use crate::gpu::{self, Gpu, Halt, Trouble, Tuned};
 use crate::list::{Packed, Taken, Words};
 use crate::pattern::Pattern;
 use crate::speed::Speed;
@@ -169,6 +169,9 @@ pub struct Card {
     vendor: &'static str,
     /// "driver" or "card" when that is new since the last timing on this PC, else empty.
     changed: &'static str,
+    /// The build the card hunts with right now, "stock" or "reg128". Not always the one that is
+    /// remembered as the fastest: that one can fail to build or fail its check at the next start.
+    build: &'static str,
 }
 
 #[derive(Clone, Serialize)]
@@ -286,6 +289,39 @@ fn claim_card<'a, T>(gpu: &'a Mutex<T>, run: &AtomicBool) -> Option<MutexGuard<'
     None
 }
 
+/// The card for work outside a hunt, or None while something else has it. A driver that panicked
+/// under this lock leaves it poisoned, which says nothing about the card in there now.
+fn idle_card<T>(gpu: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match gpu.try_lock() {
+        Ok(slot) => Some(slot),
+        Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
+/// Runs `work` on the card in the slot. A panic counts as a driver that failed, as in a hunt.
+fn attempt<T, R>(slot: &mut Option<T>, work: impl FnOnce(&mut T) -> Result<R, Halt>) -> Result<R, Halt> {
+    let gpu = slot.as_mut().ok_or_else(|| Halt::CalledOff("The graphics card is unavailable.".into()))?;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(gpu)))
+        .unwrap_or_else(|_| Err(Halt::Failed(Trouble::Hiccup("the graphics driver crashed".into()))))
+}
+
+/// Takes a card that went wrong out of its slot, and says what the window shows from here on:
+/// "none" for one that reported something untrue or whose driver keeps failing, which is not used
+/// again until the app restarts, and "restarting" for one that is worth setting up again.
+fn take_out<T>(slot: &mut Option<T>, wipe: impl FnOnce(&mut T), failures: &mut Vec<Instant>, trouble: &Trouble) -> Card {
+    if let Some(mut gpu) = slot.take() {
+        // A card that failed in the middle of a batch may still hold that batch's key. A driver
+        // this far gone may crash here too, and that must not stop the rest.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            wipe(&mut gpu);
+            drop(gpu);
+        }));
+    }
+    let gone = matches!(trouble, Trouble::Lied(_)) || give_up(failures, Instant::now());
+    Card { state: if gone { "none" } else { "restarting" }, ..Card::default() }
+}
+
 /// Opens the card, checks it and gives it the build it runs fastest. A driver that crashes
 /// instead of reporting an error must not take the app with it.
 fn open_card(app: &AppHandle) -> Result<(Gpu, Card), String> {
@@ -295,7 +331,7 @@ fn open_card(app: &AppHandle) -> Result<(Gpu, Card), String> {
         if let Ok(path) = tune_file(app) {
             g.tune(path);
         }
-        let now = Card { state: "ready", name: g.name.clone(), note: g.note(), tuning: g.tuning(), measuring: g.measuring(), background: g.background(), driver: g.driver.clone(), vendor: g.vendor, changed: g.changed };
+        let now = Card { state: "ready", name: g.name.clone(), note: g.note(), tuning: g.tuning(), measuring: g.measuring(), background: g.background(), driver: g.driver.clone(), vendor: g.vendor, changed: g.changed, build: g.active_build() };
         g.take_note();
         Ok((g, now))
     }))
@@ -381,9 +417,13 @@ impl Engine {
         });
     }
 
+    /// Goes up every time the window gains or loses focus. Even ones are in focus.
+    fn focus_generation(&self) -> u64 {
+        self.focus.load(Ordering::SeqCst)
+    }
+
     fn focus_token(&self) -> Option<u64> {
-        let value = self.focus.load(Ordering::SeqCst);
-        (value % 2 == 0).then_some(value)
+        Some(self.focus_generation()).filter(|v| v % 2 == 0)
     }
 
     pub(crate) fn cancel_benchmark(&self) {
@@ -451,6 +491,21 @@ impl Engine {
                 }
             }
         });
+    }
+
+    /// The one thing that happens to a card that went wrong, in a hunt or in a benchmark: it is
+    /// taken out, the window is told, and it is set up again in the background if it is worth it.
+    /// Returns whether it is gone for good.
+    fn retire(&self, app: &AppHandle, mut slot: MutexGuard<Option<Gpu>>, trouble: &Trouble) -> bool {
+        let now = take_out(&mut slot, Gpu::wipe, &mut self.failures.held(), trouble);
+        *self.card.held() = now.clone();
+        drop(slot);
+        let gone = now.state == "none";
+        let _ = app.emit("engine-about", about_now(now));
+        if !gone {
+            reopen(app.clone(), self.gpu.clone(), self.card.clone());
+        }
+        gone
     }
 
     /// Sets up the graphics card in the background, so the window opens right away.
@@ -604,8 +659,8 @@ impl Hunt {
     /// Each group gets its own stop flag. A driver error just after a handoff can switch the
     /// hunt back to CPU before the old workers have checked their flags.
     fn on_cpu(&self) -> Arc<AtomicBool> {
-        let focused = self.app.state::<Engine>().focus_token().is_some();
-        *self.speed.held() = Speed::new(false, Instant::now(), self.tried.load(Ordering::Relaxed), focused);
+        let focus = self.app.state::<Engine>().focus_generation();
+        *self.speed.held() = Speed::new(false, Instant::now(), self.tried.load(Ordering::Relaxed), focus);
         let active = Arc::new(AtomicBool::new(true));
         for _ in 0..threads() {
             if !self.run.load(Ordering::Relaxed) {
@@ -645,7 +700,7 @@ impl Hunt {
     fn on_card(self, gpu: Arc<Mutex<Option<Gpu>>>, card: Arc<Mutex<Card>>) {
         let Some(mut slot) = claim_card(&gpu, &self.run) else { return };
         // A panic in the middle of a batch counts as a driver that failed: its batch key is
-        // wiped below like any other failure's.
+        // wiped in `take_out` like any other failure's.
         let end = match slot.as_mut() {
             Some(g) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.card_loop(g, &card)))
                 .unwrap_or_else(|_| Err(Trouble::Hiccup("the graphics driver crashed".into()))),
@@ -657,20 +712,9 @@ impl Hunt {
             }
         };
         let Err(trouble) = end else { return };
-        // A card that failed in the middle of a batch may still hold that batch's key.
-        if let Some(g) = slot.as_mut() {
-            g.wipe();
-        }
-        *slot = None;
-        let engine = self.app.state::<Engine>();
-        let gone = matches!(trouble, Trouble::Lied(_)) || give_up(&mut engine.failures.held(), Instant::now());
-        let now = Card { state: if gone { "none" } else { "restarting" }, ..Card::default() };
-        *card.held() = now.clone();
-        drop(slot);
-        let _ = self.app.emit("engine-about", about_now(now));
+        let gone = self.app.state::<Engine>().retire(&self.app, slot, &trouble);
         let active = self.on_cpu();
         if !gone {
-            reopen(self.app.clone(), gpu.clone(), card.clone());
             self.move_to_card_when_ready(gpu, card, active);
         }
     }
@@ -709,11 +753,11 @@ impl Hunt {
             if last_profile != Some(profile) {
                 gpu.set_profile(profile);
                 last_profile = Some(profile);
-                *self.speed.held() = Speed::new(true, Instant::now(), self.tried.load(Ordering::Relaxed), engine.focus_token().is_some());
+                *self.speed.held() = Speed::new(true, Instant::now(), self.tried.load(Ordering::Relaxed), engine.focus_generation());
             }
             let (n, seeds) = gpu.hunt_batch(|| engine.focus_token())?;
             let tried = self.tried.fetch_add(n, Ordering::Relaxed) + n;
-            self.speed.held().record(Instant::now(), tried, engine.focus_token().is_some());
+            self.speed.held().record(Instant::now(), tried, engine.focus_generation());
             if let Some(note) = gpu.take_note() {
                 let now = {
                     let mut c = card.held();
@@ -721,6 +765,7 @@ impl Hunt {
                     c.tuning = gpu.tuning();
                     c.measuring = gpu.measuring();
                     c.background = gpu.background();
+                    c.build = gpu.active_build();
                     c.clone()
                 };
                 let _ = self.app.emit("engine-about", about_now(now));
@@ -782,7 +827,7 @@ impl Hunt {
             }
             let vault_error = self.vault.held().save_due().err().unwrap_or_default();
             let tried = self.tried.load(Ordering::Relaxed);
-            let (rate, gpu, focus_rates) = self.speed.held().read(Instant::now(), tried, engine.focus_token().is_some());
+            let (rate, gpu, focus_rates) = self.speed.held().read(Instant::now(), tried, engine.focus_generation());
             let tick = Tick {
                 hunt: self.id,
                 tried,
@@ -844,6 +889,8 @@ struct Score {
     choice: &'static str,
     benchmark_version: u32,
     benchmark_rate: u64,
+    /// A random number for this one run, so the server stores it once however often it is sent.
+    run: String,
 }
 
 #[derive(Default)]
@@ -851,6 +898,19 @@ struct Benchmark {
     running: bool,
     cancelled: bool,
     result: Option<Score>,
+    /// This score was sent and no clear answer came back: it may be stored.
+    unsure: bool,
+}
+
+/// What became of a score the user chose to share.
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(tag = "outcome", rename_all = "lowercase")]
+pub enum Shared {
+    Sent,
+    /// Certainly not stored: it never left this PC, or the server said no.
+    Unsent { message: String },
+    /// It was sent and the answer got lost.
+    Unconfirmed { message: String },
 }
 
 const FOCUS_LOST: &str = "VanityVault lost focus. This result was discarded. Keep this window in front and try again.";
@@ -865,6 +925,7 @@ impl Benchmark {
         }
         let token = focus.ok_or(FOCUS_LOST)?;
         self.result = None;
+        self.unsure = false;
         self.cancelled = false;
         self.running = true;
         Ok(token)
@@ -873,6 +934,23 @@ impl Benchmark {
     fn cancel(&mut self) {
         self.cancelled = true;
         self.result = None;
+    }
+
+    /// Takes the answer to a try at sharing. Once a try has gone unanswered, only a clear yes ends
+    /// the doubt: a no to a later try says nothing about the first.
+    fn shared(&mut self, answer: Result<(), WireError>) -> Shared {
+        match answer {
+            Ok(()) => {
+                self.result = None;
+                self.unsure = false;
+                Shared::Sent
+            }
+            Err(e) if self.unsure || e.unclear() => {
+                self.unsure = true;
+                Shared::Unconfirmed { message: e.message }
+            }
+            Err(e) => Shared::Unsent { message: e.message },
+        }
     }
 
     fn check(&self, start: u64, current: Option<u64>) -> Result<(), String> {
@@ -895,6 +973,15 @@ pub enum BenchmarkEvent {
     Failed { message: String },
 }
 
+/// What the user reads when the card, and not the user, ended a benchmark.
+fn benchmark_fault(trouble: &Trouble, gone: bool) -> &'static str {
+    match trouble {
+        Trouble::Lied(_) => "The graphics card gave a wrong answer, so this run has no result. Hunts use the processor until you restart VanityVault.",
+        Trouble::Hiccup(_) if gone => "The graphics driver has failed too often in the last hour. Hunts use the processor until you restart VanityVault.",
+        Trouble::Hiccup(_) => "The graphics driver stopped answering, so this run has no result. The card is being set up again: try once more when the sidebar shows it.",
+    }
+}
+
 #[tauri::command]
 pub fn engine_cancel_benchmark(engine: State<Engine>) {
     engine.cancel_benchmark();
@@ -914,39 +1001,48 @@ pub fn engine_benchmark(
             return Err("Unlock the vault before benchmarking.".into());
         }
         let card = engine.card.held().clone();
-        if card.state != "ready" || card.tuning {
-            return Err("Wait for the graphics card to finish tuning during a hunt.".into());
+        match card.state {
+            "ready" if card.tuning => return Err("Wait for the graphics card to finish tuning during a hunt.".into()),
+            "ready" => {}
+            "none" => return Err("No graphics card is in use, so there is nothing to benchmark.".into()),
+            _ => return Err("The graphics card is being set up. Try again in a moment.".into()),
         }
         engine.benchmark.held().begin(engine.hunting(), engine.focus_token())?
     };
     let worker = std::thread::Builder::new().name("GPU benchmark".into()).spawn(move || {
         let engine = app.state::<Engine>();
         let check = || engine.benchmark.held().check(start, engine.focus_token());
-        let run = || -> Result<Score, String> {
-            check()?;
-            let mut guard = engine.gpu.try_lock().map_err(|_| "The graphics card is busy. Try again in a moment.")?;
-            let gpu = guard.as_mut().ok_or("The graphics card is unavailable.")?;
-            let rate = gpu.benchmark(check, |measuring, remaining| {
-                let event = if measuring { BenchmarkEvent::Measuring { remaining } } else { BenchmarkEvent::Warmup { remaining } };
-                if progress.send(event).is_err() {
-                    engine.cancel_benchmark();
-                }
-            })?;
-            Ok(Score {
-                card: gpu.name.clone(),
-                driver: gpu.driver.clone(),
-                app: env!("CARGO_PKG_VERSION"),
-                choice: gpu.active_build(),
-                benchmark_version: gpu::BENCHMARK_VERSION,
-                benchmark_rate: rate,
-            })
+        let result: Result<Score, String> = match idle_card(&engine.gpu) {
+            None => Err("The graphics card is busy. Try again in a moment.".into()),
+            Some(mut slot) => {
+                let result = attempt(&mut slot, |gpu| {
+                    let rate = gpu.benchmark(check, |measuring, remaining| {
+                        let event = if measuring { BenchmarkEvent::Measuring { remaining } } else { BenchmarkEvent::Warmup { remaining } };
+                        if progress.send(event).is_err() {
+                            engine.cancel_benchmark();
+                        }
+                    })?;
+                    Ok(Score {
+                        card: gpu.name.clone(),
+                        driver: gpu.driver.clone(),
+                        app: env!("CARGO_PKG_VERSION"),
+                        choice: gpu.active_build(),
+                        benchmark_version: gpu::BENCHMARK_VERSION,
+                        benchmark_rate: rate,
+                        run: vault::hex(&vault::random::<16>()),
+                    })
+                });
+                result.map_err(|halt| match halt {
+                    Halt::CalledOff(message) => message,
+                    // The same as when it happens in a hunt.
+                    Halt::Failed(trouble) => benchmark_fault(&trouble, engine.retire(&app, slot, &trouble)).into(),
+                })
+            }
         };
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
-            .unwrap_or_else(|_| Err("The graphics driver interrupted the benchmark.".into()));
         let event = {
             let mut bench = engine.benchmark.held();
             bench.running = false;
-            match bench.check(start, engine.focus_token()).and(result) {
+            match result.and_then(|score| bench.check(start, engine.focus_token()).map(|()| score)) {
                 Ok(score) => {
                     let rate = score.benchmark_rate;
                     gpu::save_benchmark(&path, &score.card, &score.driver, rate);
@@ -981,17 +1077,28 @@ pub fn engine_retune(app: AppHandle, engine: State<Engine>) -> Result<(), String
 /// Only the core supplies the measured rate. The existing speed request
 /// always opens the Send dialog, even after granting automatic backup consent.
 #[tauri::command(async)]
-pub fn engine_share(app: AppHandle, engine: State<Engine>, backup: State<SharedBackup>, yes: bool) -> Result<(), String> {
+pub fn engine_share(app: AppHandle, engine: State<Engine>, backup: State<SharedBackup>) -> Result<Shared, String> {
     let card = engine.card.held().clone();
     let path = tune_file(&app)?;
-    if yes {
-        let score = engine.benchmark.held().result.clone()
-            .filter(|s| s.card == card.name && s.driver == card.driver && card.state == "ready" && !card.tuning)
-            .ok_or("Run a fresh benchmark before sharing this card's speed.")?;
-        backup.held().share(json!(score))?;
+    let score = engine.benchmark.held().result.clone()
+        .filter(|s| s.card == card.name && s.driver == card.driver && card.state == "ready" && !card.tuning)
+        .ok_or("Run a fresh benchmark before sharing this card's speed.")?;
+    let answer = backup.held().share(json!(score));
+    let shared = engine.benchmark.held().shared(answer);
+    match shared {
+        Shared::Sent => gpu::set_shared(&path, &card.name, &card.driver, "yes"),
+        Shared::Unconfirmed { .. } => gpu::set_shared(&path, &card.name, &card.driver, "unsure"),
+        Shared::Unsent { .. } => {}
     }
+    Ok(shared)
+}
+
+/// The user doesn't want to share this card's speed. Nothing is sent.
+#[tauri::command]
+pub fn engine_keep_private(app: AppHandle, engine: State<Engine>) -> Result<(), String> {
+    let card = engine.card.held().clone();
     engine.benchmark.held().result = None;
-    gpu::set_shared(&path, &card.name, &card.driver, if yes { "yes" } else { "no" });
+    gpu::set_shared(&tune_file(&app)?, &card.name, &card.driver, "no");
     Ok(())
 }
 
@@ -1046,7 +1153,7 @@ pub fn hunt_start(
         list: words.map(|w| Arc::new(List::new(w))),
         run,
         tried: Arc::default(),
-        speed: Arc::new(Mutex::new(Speed::new(on_gpu, Instant::now(), 0, engine.focus_token().is_some()))),
+        speed: Arc::new(Mutex::new(Speed::new(on_gpu, Instant::now(), 0, engine.focus_generation()))),
         vault: vault.inner().clone(),
         app,
         busy: engine.busy.clone(),
@@ -1284,14 +1391,96 @@ mod tests {
     #[test]
     fn sharing_contains_only_the_standalone_measurement() {
         let score = Score {
-            card: "test".into(), driver: "test".into(), app: "0.4.2", choice: "reg128",
-            benchmark_version: gpu::BENCHMARK_VERSION, benchmark_rate: 158_000_000,
+            card: "test".into(), driver: "test".into(), app: "0.4.3", choice: "reg128",
+            benchmark_version: gpu::BENCHMARK_VERSION, benchmark_rate: 158_000_000, run: "00ff".into(),
         };
-        assert_eq!(json!(score), json!({"card":"test","driver":"test","app":"0.4.2","choice":"reg128",
-            "benchmark_version":1,"benchmark_rate":158_000_000}));
+        assert_eq!(json!(score), json!({"card":"test","driver":"test","app":"0.4.3","choice":"reg128",
+            "benchmark_version":1,"benchmark_rate":158_000_000,"run":"00ff"}));
         let mut b = Benchmark { result: Some(score), ..Default::default() };
         b.cancel();
         assert!(b.result.is_none());
+    }
+
+    #[test]
+    fn an_unanswered_share_stays_in_doubt_until_a_clear_yes() {
+        let err = |status, unsent| WireError { status, message: "why".into(), unsent };
+        let score = Score {
+            card: "test".into(), driver: "test".into(), app: "0.4.3", choice: "stock",
+            benchmark_version: 1, benchmark_rate: 1, run: "00ff".into(),
+        };
+        let mut b = Benchmark { result: Some(score), ..Default::default() };
+        // Not sent, or refused: certainly not stored, and the score can be sent again.
+        for (status, unsent) in [(0, true), (400, false), (429, false)] {
+            assert_eq!(b.shared(Err(err(status, unsent))), Shared::Unsent { message: "why".into() });
+            assert!(b.result.is_some() && !b.unsure);
+        }
+        // Sent and unanswered. From here a cancel, a refusal or no connection leaves the doubt.
+        for (status, unsent) in [(0, false), (0, true), (429, false), (500, false)] {
+            assert_eq!(b.shared(Err(err(status, unsent))), Shared::Unconfirmed { message: "why".into() });
+            assert_eq!(b.result.as_ref().unwrap().run, "00ff");
+        }
+        assert_eq!(b.shared(Ok(())), Shared::Sent);
+        assert!(b.result.is_none() && !b.unsure);
+        // A new run starts without the old one's doubt.
+        b.unsure = true;
+        b.begin(false, Some(0)).unwrap();
+        assert!(!b.unsure);
+        assert_eq!(json!(Shared::Unconfirmed { message: "why".into() }), json!({"outcome":"unconfirmed","message":"why"}));
+        assert_eq!(json!(Shared::Sent), json!({"outcome":"sent"}));
+    }
+
+    /// Every way a benchmark can end, each followed by another benchmark and by a hunt.
+    #[test]
+    fn a_benchmark_treats_the_card_as_a_hunt_does() {
+        type Work = fn(&mut &'static str) -> Result<u64, Halt>;
+        let cases: [(&str, Work, &str); 5] = [
+            ("cancelled", |_| Err(Halt::CalledOff("Benchmark cancelled.".into())), "ready"),
+            ("focus lost", |_| Err(Halt::CalledOff(FOCUS_LOST.into())), "ready"),
+            ("driver error", |_| Err(Trouble::Hiccup("reset".into()).into()), "restarting"),
+            ("driver panic", |_| panic!("the driver crashed (this panic is part of the test)"), "restarting"),
+            ("wrong answer", |_| Err(Trouble::Lied("not a match".into()).into()), "none"),
+        ];
+        for (name, work, after) in cases {
+            let gpu = Mutex::new(Some("card"));
+            let mut failures = Vec::new();
+            let mut wiped = 0;
+            let mut slot = idle_card(&gpu).expect(name);
+            // One at a time: a second benchmark has to wait its turn.
+            assert!(idle_card(&gpu).is_none());
+            let state = match attempt(&mut slot, work) {
+                Err(Halt::Failed(trouble)) => take_out(&mut slot, |_| wiped += 1, &mut failures, &trouble).state,
+                _ => "ready",
+            };
+            drop(slot);
+            assert_eq!(state, after, "{name}");
+            assert_eq!(wiped, usize::from(after != "ready"), "{name}");
+            assert_eq!(failures.len(), usize::from(after == "restarting"), "{name}");
+            // The next hunt finds the card where it left it, or none, and then runs on the processor.
+            let run = AtomicBool::new(true);
+            assert_eq!(claim_card(&gpu, &run).unwrap().is_some(), after == "ready", "{name}");
+            // The next benchmark runs on the same card, or on the one that was set up again.
+            let mut slot = idle_card(&gpu).expect(name);
+            if after != "ready" {
+                assert!(matches!(attempt(&mut slot, |_| Ok(1)), Err(Halt::CalledOff(_))), "{name}");
+                *slot = Some("card, set up again");
+            }
+            assert!(matches!(attempt(&mut slot, |_| Ok(7)), Ok(7)), "{name}");
+        }
+        // A driver that keeps failing is given up on, whether hunts or benchmarks met it, and a
+        // crash while it is being cleaned up changes nothing.
+        let mut failures = vec![Instant::now(); MAX_FAILURES - 1];
+        let mut slot = Some("card");
+        let trouble = Trouble::Hiccup("reset".into());
+        assert_eq!(take_out(&mut slot, |_| panic!("so is this one"), &mut failures, &trouble).state, "none");
+        assert!(slot.is_none());
+        // A lock a crashed thread left behind is not a busy card.
+        let gpu = Mutex::new(Some("card"));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _slot = gpu.lock().unwrap();
+            panic!("and this one");
+        }));
+        assert!(gpu.is_poisoned());
+        assert!(idle_card(&gpu).unwrap().is_some());
     }
 
     #[test]

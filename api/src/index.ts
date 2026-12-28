@@ -394,16 +394,23 @@ const calls: Record<string, (b: Body, env: Env, req: Request) => Promise<unknown
     if (b.choice !== 'stock' && b.choice !== 'reg128') throw new Fail(400, 'Bad choice.');
     const card = [now(), text(b.card, 'card', 80), text(b.driver, 'driver', 40), text(b.app, 'app version', 24), b.choice];
     const benchmark = 'benchmark_version' in b || 'benchmark_rate' in b;
-    if (benchmark && (b.benchmark_version !== 1 || Object.keys(b).length !== 6)) throw new Fail(400, 'Bad benchmark format.');
+    // `run`: the app's random number for one benchmark, from 0.4.3 on. An app that got no answer
+    // sends the same run again, and it is stored once. 0.4.2 sends none.
+    const run = 'run' in b ? b.run : null;
+    if (benchmark && (b.benchmark_version !== 1 || Object.keys(b).length !== (run === null ? 6 : 7))) throw new Fail(400, 'Bad benchmark format.');
+    if (run !== null && (typeof run !== 'string' || !/^[0-9a-f]{32}$/.test(run))) throw new Fail(400, 'Bad run.');
     const row = benchmark
-      ? [...card, 1, rate(b.benchmark_rate, 'benchmark speed', 10_000)]
+      ? [...card, 1, rate(b.benchmark_rate, 'benchmark speed', 10_000), run]
       : [...card, rate(b.stock_rate, 'speed', 10_000), rate(b.alt_rate, 'speed', 0), rate(b.best_rate, 'speed', 0)];
     const today = await env.DB.prepare(
-      'SELECT (SELECT COUNT(*) FROM speeds WHERE at > ?1) + (SELECT COUNT(*) FROM speed_benchmarks WHERE at > ?1) AS n'
-    ).bind(now() - 86_400).first<{ n: number }>();
+      `SELECT (SELECT COUNT(*) FROM speeds WHERE at > ?1) + (SELECT COUNT(*) FROM speed_benchmarks WHERE at > ?1) AS n,
+              EXISTS (SELECT 1 FROM speed_benchmarks WHERE run = ?2) AS again`
+    ).bind(now() - 86_400, run).first<{ n: number; again: number }>();
+    // Asked before the day's limit: a result that is in already gets its yes on a full day too.
+    if (today?.again) return { ok: true };
     if ((today?.n ?? 0) >= SPEEDS_A_DAY) throw new Fail(429, 'Enough results for today, thank you. Try again tomorrow.');
     const insert = benchmark
-      ? 'INSERT INTO speed_benchmarks (at, card, driver, app, choice, benchmark_version, benchmark_rate) VALUES (?, ?, ?, ?, ?, ?, ?)'
+      ? 'INSERT INTO speed_benchmarks (at, card, driver, app, choice, benchmark_version, benchmark_rate, run) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (run) DO NOTHING'
       : 'INSERT INTO speeds (at, card, driver, app, choice, stock_rate, alt_rate, best_rate) VALUES (?, ?, ?, ?, ?, ?, ?, ?)';
     await env.DB.prepare(insert).bind(...row).run();
     return { ok: true };

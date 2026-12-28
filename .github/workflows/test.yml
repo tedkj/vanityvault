@@ -1,9 +1,9 @@
 # Runs the tests on every push to main and on every pull request, on GitHub's own machine.
-# Kept apart from build.yml: nothing here signs, attests or publishes, and a problem with a test
-# runner can never stand in the way of a release build.
+# Nothing here signs, attests or publishes. A release depends on it all the same: build.yml attests
+# nothing for a commit unless this run was green for that same commit, pushed to main.
 #
-# GitHub's machines have no graphics card, so the tests that need one (marked `ignore` in gpu.rs)
-# are not run here. They are run on a real card before each release.
+# GitHub's machines have no graphics card, so the tests that need one (`card_...` in gpu.rs, marked
+# `ignore`) are not run here. They are run on a real card before each release, one at a time.
 name: Tests
 
 on:

@@ -1,20 +1,24 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { engine, type BenchmarkEvent } from './engine';
   import { trap } from './focus';
 
   let { card, onBack }: { card: string; onBack: () => void } = $props();
+  // Kept from when this opened: a card that fails in the test has no name until it is set up again.
+  const name = untrack(() => card);
   let event = $state<BenchmarkEvent | null>(null);
   let sending = $state(false);
   let stopping = $state(false);
   let error = $state('');
+  // This score was sent and no answer came back: it may be stored, so it can't be called private.
+  let unsure = $state(false);
   let active = true;
   const running = $derived(event?.phase === 'warmup' || event?.phase === 'measuring');
 
   async function start() {
     if (running || sending) return;
     error = '';
-    stopping = false;
+    stopping = unsure = false;
     event = { phase: 'warmup', remaining: 5 };
     try {
       await engine.engineBenchmark((next) => {
@@ -47,8 +51,13 @@
     error = '';
     try {
       // The core holds the score. The window can request a review, never supply a rate.
-      await engine.engineShare(true);
-      if (active) onBack();
+      const shared = await engine.engineShare();
+      if (shared.outcome === 'sent') {
+        if (active) onBack();
+        return;
+      }
+      unsure = shared.outcome === 'unconfirmed';
+      error = shared.message;
     } catch (e) {
       error = String(e);
     } finally {
@@ -68,14 +77,18 @@
   <div class="sheet bench" role="dialog" aria-modal="true" use:trap aria-labelledby="bench-title">
     <div class="label">GPU benchmark &middot; Maximum</div>
     <h2 id="bench-title">{event?.phase === 'done' ? 'Your benchmark result' : 'Benchmark your graphics card'}</h2>
-    <p class="cardname">{card}</p>
+    <p class="cardname">{name}</p>
 
     {#if event?.phase === 'done'}
       <div class="score" role="status">
         <b>{(event.rate / 1e6).toFixed(2)}</b> million keys / second
       </div>
       <p>15-second average after a 5-second warmup. Your usual GPU profile is unchanged.</p>
-      <p>Nothing has been sent. Review the score, test version, card, driver, app version and GPU build before choosing whether to share.</p>
+      {#if unsure}
+        <p class="unsure"><b>This score may have been shared.</b> It was sent, but no clear answer came back. You can send it again: the same run is stored only once.</p>
+      {:else}
+        <p>Nothing has been sent. Review the score, test version, card, driver, app version and GPU build before choosing whether to share.</p>
+      {/if}
     {:else}
       <div class="notice">
         <b>Keep VanityVault in focus for the entire test.</b>
@@ -99,11 +112,11 @@
     {#if error}<p class="bad" role="alert">{error}</p>{/if}
     <div class="row end">
       <button class="btn" disabled={sending || stopping} onclick={cancel}>
-        {running ? 'Cancel benchmark' : event?.phase === 'done' ? 'Keep private' : 'Back'}
+        {running ? 'Cancel benchmark' : event?.phase === 'done' && !unsure ? 'Keep private' : 'Back'}
       </button>
       {#if !running}
         {#if event?.phase === 'done'}
-          <button class="btn pri" disabled={sending} onclick={share}>Review &amp; share…</button>
+          <button class="btn pri" disabled={sending} onclick={share}>{unsure ? 'Send again…' : 'Review & share…'}</button>
         {:else}
           <button class="btn pri" onclick={start}>{event?.phase === 'failed' ? 'Try again' : 'Start benchmark'}</button>
         {/if}
@@ -138,5 +151,6 @@
   .score { display: flex; gap: 14px; align-items: baseline; color: var(--mute); margin-top: 18px; }
   .score b { color: var(--green); font-size: 48px; letter-spacing: -.04em; font-weight: 550; }
   .bad { color: var(--red); }
+  .unsure b { color: #f5c467; font-weight: 550; }
   .end { display: flex; gap: 12px; margin-top: 26px; justify-content: flex-end; }
 </style>

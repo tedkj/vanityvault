@@ -51,9 +51,25 @@ const MIN_KDF: Kdf = Kdf { m_kib: 262_144, t: 3, p: 1 };
 #[cfg(test)]
 const MIN_KDF: Kdf = Kdf { m_kib: 8, t: 1, p: 1 };
 
+#[derive(Debug)]
 pub struct WireError {
+    /// The server's answer, or 0 when there was none this app could read.
     pub status: u16,
     pub message: String,
+    /// The request certainly never left this PC: it was not approved, or nothing could connect.
+    pub unsent: bool,
+}
+
+impl WireError {
+    fn unsent(message: impl Into<String>) -> Self {
+        Self { status: 0, message: message.into(), unsent: true }
+    }
+
+    /// The request may have reached the server and done its work there, although no answer says
+    /// so. A server that said no (400 to 499) has not stored anything.
+    pub fn unclear(&self) -> bool {
+        !self.unsent && (self.status == 0 || self.status >= 500)
+    }
 }
 
 /// How a request reaches the server, so the transport can be swapped out.
@@ -112,19 +128,24 @@ impl Http {
             (body.len() <= 16 * 1024 * 1024).then(|| serde_json::from_slice(&body).ok()).flatten()
         }
         match req.send_string(raw) {
-            Ok(resp) => read(resp).ok_or_else(|| WireError { status: 0, message: BAD_ANSWER.into() }),
+            Ok(resp) => read(resp).ok_or_else(|| WireError { status: 0, message: BAD_ANSWER.into(), unsent: false }),
             Err(ureq::Error::Status(status, resp)) => {
                 let said = read(resp).and_then(|v| v["error"].as_str().map(|s| s.chars().take(200).collect::<String>()));
-                Err(WireError { status, message: said.unwrap_or_else(|| format!("The VanityCloud server answered with error {status}.")) })
+                let message = said.unwrap_or_else(|| format!("The VanityCloud server answered with error {status}."));
+                Err(WireError { status, message, unsent: false })
             }
-            Err(_) => Err(WireError { status: 0, message: "Could not reach the VanityCloud server. Check your internet connection.".into() }),
+            // No address or no connection: nothing has been sent. Anything later may have been.
+            Err(ureq::Error::Transport(e)) if matches!(e.kind(), ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed) => {
+                Err(WireError::unsent("Could not reach the VanityCloud server. Check your internet connection."))
+            }
+            Err(_) => Err(WireError { status: 0, message: "No answer came back from the VanityCloud server. Check your internet connection.".into(), unsent: false }),
         }
     }
 }
 
 impl Wire for Http {
     fn call_after(&self, path: &str, token: Option<&str>, body: Value, before: &dyn Fn() -> Result<(), String>) -> Result<Value, WireError> {
-        before().map_err(|message| WireError { status: 0, message })?;
+        before().map_err(WireError::unsent)?;
         self.send(path, token, &body.to_string())
     }
 }
@@ -263,11 +284,11 @@ impl Wire for Asking {
     fn call_after(&self, path: &str, token: Option<&str>, body: Value, before: &dyn Fn() -> Result<(), String>) -> Result<Value, WireError> {
         let raw = body.to_string();
         if !self.approved(path, token, &raw) {
-            return Err(WireError { status: 0, message: CANCELLED.into() });
+            return Err(WireError::unsent(CANCELLED));
         }
-        before().map_err(|message| WireError { status: 0, message })?;
+        before().map_err(WireError::unsent)?;
         if !self.ask.is_open() {
-            return Err(WireError { status: 0, message: CANCELLED.into() });
+            return Err(WireError::unsent(CANCELLED));
         }
         self.inner.send(path, token, &raw)
     }
@@ -378,8 +399,9 @@ impl Backup {
 
     /// A card's measured speed, when the user chose to share it (see engine.rs). No account is
     /// involved. It travels the same wire as everything else, so the Send window shows it first.
-    pub fn share(&self, body: Value) -> Result<(), String> {
-        self.wire.call("speed", None, body).map(|_| ()).map_err(|e| e.message)
+    /// The whole error comes back, since a lost answer is not the same as a no.
+    pub fn share(&self, body: Value) -> Result<(), WireError> {
+        self.wire.call("speed", None, body).map(|_| ())
     }
 
     pub fn username(&self) -> Option<&str> {
@@ -1050,6 +1072,8 @@ mod tests {
         /// While set, every call fails with this.
         fail: Option<(u16, &'static str)>,
         cancel_after: Option<usize>,
+        /// Shared benchmarks, one row each.
+        speeds: Vec<Value>,
     }
     #[derive(Clone, Default)]
     struct Server(Arc<Mutex<Fake>>);
@@ -1070,14 +1094,14 @@ mod tests {
         fn call_after(&self, path: &str, token: Option<&str>, b: Value, before: &dyn Fn() -> Result<(), String>) -> Result<Value, WireError> {
             if let Some(ref mut n) = self.0.held().cancel_after {
                 if *n == 0 {
-                    return Err(WireError { status: 0, message: CANCELLED.into() });
+                    return Err(WireError::unsent(CANCELLED));
                 }
                 *n -= 1;
             }
-            before().map_err(|message| WireError { status: 0, message })?;
+            before().map_err(WireError::unsent)?;
             let mut guard = self.0.lock().unwrap();
             let f = &mut *guard;
-            let fail = |status, message: &str| Err(WireError { status, message: message.into() });
+            let fail = |status, message: &str| Err(WireError { status, message: message.into(), unsent: false });
             if let Some((status, message)) = f.fail {
                 return fail(status, message);
             }
@@ -1129,6 +1153,16 @@ mod tests {
                     let id = a["account_id"].as_str().unwrap().to_string();
                     f.sessions.retain(|_, v| *v != id);
                     return Ok(f.open(&id));
+                }
+                "speed" => {
+                    if !f.speeds.iter().any(|row| row["run"] == b["run"]) {
+                        f.speeds.push(b);
+                    }
+                    if f.lose > 0 {
+                        f.lose -= 1;
+                        return fail(0, "No answer.");
+                    }
+                    return Ok(json!({ "ok": true }));
                 }
                 _ => {}
             }
@@ -1569,6 +1603,67 @@ mod tests {
         assert!(!unproven(Some(("someone.else", "bb22")), Some("ted.vault"), Some("aa11")));
         assert!(!unproven(Some(("ted.vault", "aa11")), None, None));
         assert!(!unproven(None, Some("ted.vault"), Some("aa11")));
+    }
+
+    #[test]
+    fn a_shared_speed_whose_answer_got_lost_is_in_doubt_and_stored_once() {
+        let server = Server::default();
+        let backup = client(&server);
+        let score = json!({ "card": "Test Card", "benchmark_rate": 157_000_000, "run": "00ff" });
+        // Turned down in the Send window: nothing left this PC.
+        server.0.lock().unwrap().cancel_after = Some(0);
+        let e = backup.share(score.clone()).unwrap_err();
+        assert!(!e.unclear() && e.message == CANCELLED);
+        assert_eq!(server.0.lock().unwrap().speeds.len(), 0);
+        server.0.lock().unwrap().cancel_after = None;
+        // Stored, and the answer lost.
+        server.0.lock().unwrap().lose = 1;
+        assert!(backup.share(score.clone()).unwrap_err().unclear());
+        assert_eq!(server.0.lock().unwrap().speeds.len(), 1);
+        backup.share(score.clone()).unwrap();
+        assert_eq!(server.0.lock().unwrap().speeds, [score]);
+        // A server that breaks may have stored it first. One that says no has not.
+        for (status, unclear) in [(500, true), (503, true), (400, false), (429, false)] {
+            server.0.lock().unwrap().fail = Some((status, "why"));
+            assert_eq!(backup.share(json!({})).unwrap_err().unclear(), unclear, "{status}");
+        }
+    }
+
+    /// The real transport: no connection means nothing was sent, a connection that breaks after
+    /// the request went out means nobody knows.
+    #[test]
+    fn the_transport_tells_not_sent_from_not_answered() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            for answer in ["", "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\n{\"ok\":tr", "HTTP/1.1 429 Too Many\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"error\":\"full\"}"] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let mut text = String::new();
+                while !text.contains("\"run\"") {
+                    let n = socket.read(&mut buf).unwrap();
+                    assert!(n > 0);
+                    text.push_str(&String::from_utf8_lossy(&buf[..n]));
+                }
+                got.push(text);
+                socket.write_all(answer.as_bytes()).unwrap();
+            }
+            got
+        });
+        let http = Http::new(&base);
+        let send = || http.call("speed", None, json!({ "run": "00ff" })).unwrap_err();
+        let lost = send();
+        assert!(lost.unclear() && lost.message.starts_with("No answer came back"), "{lost:?}");
+        let half = send();
+        assert!(half.unclear() && half.message == BAD_ANSWER, "{half:?}");
+        let refused = send();
+        assert!(!refused.unclear() && refused.status == 429, "{refused:?}");
+        assert_eq!(server.join().unwrap().len(), 3);
+        // Nobody listens there any more.
+        let closed = send();
+        assert!(closed.unsent && !closed.unclear() && closed.message.starts_with("Could not reach"), "{closed:?}");
     }
 
     #[test]

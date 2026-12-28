@@ -5,6 +5,7 @@
 //   node test/run.mjs --serve   only start the local server and keep it running (for the app's own test)
 
 import { spawn, execSync } from 'node:child_process';
+import { connect } from 'node:net';
 import { rmSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
@@ -368,6 +369,40 @@ await check('fresh versioned benchmarks stay separate from older hunt speeds', a
     stdio: 'pipe', env: { ...process.env, CI: '1' },
   });
   assert.deepEqual(JSON.parse(out.toString())[0].results, [{ ...good, legacy: 2 }]);
+});
+
+await check('a benchmark sent again after a lost answer is stored once', async () => {
+  const run = hexId(16);
+  const score = { card: 'Test Card', driver: '123.45', app: '0.4.3', choice: 'reg128', benchmark_version: 1, benchmark_rate: 151230000, run };
+  for (const bad of ['', 'ABCDEF', hexId(15), hexId(17), 'g'.repeat(32), 5, null]) {
+    assert.equal((await call('speed', { ...score, run: bad })).status, 400);
+  }
+  assert.equal((await call('speed', { ...score, extra: 1 })).status, 400);
+  // The app hangs up as soon as its request is out, as when the connection drops: no answer is read.
+  const text = JSON.stringify(score);
+  await new Promise((done, fail) => {
+    const socket = connect(PORT, '127.0.0.1', () => {
+      socket.write(
+        `POST /v1/speed HTTP/1.1\r\nHost: 127.0.0.1:${PORT}\r\nContent-Type: application/json\r\ncf-connecting-ip: ${sender}\r\nContent-Length: ${text.length}\r\n\r\n${text}`,
+      );
+    });
+    // The first byte of the answer means the row is in. The app never sees it.
+    socket.once('data', () => (socket.destroy(), done()));
+    socket.once('error', fail);
+  });
+  // Twice more, and twice at the same moment.
+  assert.equal((await call('speed', score)).status, 200);
+  assert.deepEqual((await Promise.all([call('speed', score), call('speed', score)])).map((r) => r.status), [200, 200]);
+  // Another run of the same card is another result, and 0.4.2 still sends none.
+  assert.equal((await call('speed', { ...score, run: hexId(16) })).status, 200);
+  const { run: _, ...old } = score;
+  assert.equal((await call('speed', old)).status, 200);
+  assert.equal((await call('speed', old)).status, 200);
+  const query = `SELECT COUNT(*) AS n, SUM(run = '${run}') AS mine, SUM(run IS NULL) AS none FROM speed_benchmarks WHERE app = '0.4.3'`;
+  const out = execSync(`npx wrangler d1 execute DB --local --persist-to ${STATE} --json --command "${query}"`, {
+    stdio: 'pipe', env: { ...process.env, CI: '1' },
+  });
+  assert.deepEqual(JSON.parse(out.toString())[0].results, [{ n: 4, mine: 1, none: 2 }]);
 });
 
 await check('one sender address gets 30 sign-in calls a minute', async () => {

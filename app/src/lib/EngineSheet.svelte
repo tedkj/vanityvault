@@ -32,7 +32,7 @@
     if (id === request) d = value;
   }
   $effect(() => {
-    void [card.state, card.note, card.tuning, card.measuring];
+    void [card.state, card.note, card.tuning, card.measuring, card.build];
     void load();
   });
 
@@ -41,12 +41,16 @@
   const VENDOR = { nvidia: 'NVIDIA', amd: 'AMD', intel: 'Intel', '': '' } as const;
 
   const t = $derived(d?.tuned ?? null);
-  const gain = $derived(t && t.stock_rate > 0 && t.alt_rate > 0 ? Math.round((t.alt_rate / t.stock_rate - 1) * 100) : 0);
+  const lead = $derived(t && t.stock_rate > 0 && t.alt_rate > 0 ? (t.alt_rate / t.stock_rate - 1) * 100 : 0);
+  const gain = $derived(Math.round(lead));
+  // What is remembered as the fastest build is not always what the card runs: that build can fail to
+  // build or fail its check when the app starts. `card.build` is the one in use.
+  const second = $derived(d?.card.build === 'reg128');
   async function decline() {
     busy = true;
     err = '';
     try {
-      await engine.engineShare(false);
+      await engine.engineKeepPrivate();
       await load();
       onChanged();
     } catch (e) {
@@ -122,8 +126,13 @@
                 </span>
               {:else if t && t.stock_rate > 0}
                 <b>
-                  {#if t.choice === 'reg128'}Second build in use{gain ? `, ${gain > 0 ? '+' : ''}${gain}%` : ''}{:else if t.alt_rate > 0}Standard build in use: it is the fastest here{:else}Measured{/if}
+                  {#if second}Second build in use{gain ? `, ${gain > 0 ? '+' : ''}${gain}%` : ''}{:else if t.alt_rate === 0}Measured{:else if t.choice === 'reg128' || lead > 0}Standard build in use{:else}Standard build in use: it is the fastest here{/if}
                 </b>
+                {#if !second && t.choice === 'reg128'}
+                  <span class="c">The second build was faster here, but it could not be prepared this time. The app tries again at the next start.</span>
+                {:else if !second && lead > 0}
+                  <span>The second build measured {lead < 0.1 ? 'less than 0.1' : (Math.floor(lead * 10) / 10).toFixed(1)}% faster. It takes 3% to switch, since less than that can be chance.</span>
+                {/if}
                 <span>Timed on {day(t.at)} with driver {t.driver}, app version {t.app}.</span>
                 <span class="rows">
                   <i>Standard build</i><em>{m(t.stock_rate)}</em>
@@ -154,7 +163,7 @@
             <dd>
               {#if t?.benchmark_rate}
                 <b class="g">{(t.benchmark_rate / 1e6).toFixed(2)} million keys a second</b>
-                <span>Last Maximum benchmark · 15-second average{t.shared === 'yes' ? ' · Shared' : ''}</span>
+                <span>Last Maximum benchmark · 15-second average{t.shared === 'yes' ? ' · Shared' : t.shared === 'unsure' ? ' · Sent, but no answer came back' : ''}</span>
               {/if}
               <span>Run a separate 20-second test to share a speed on vanityvault.no. Sharing is optional. Your hunt speeds stay on this PC.</span>
               {#if huntLive}<span class="c">Stop the hunt before benchmarking.</span>{/if}

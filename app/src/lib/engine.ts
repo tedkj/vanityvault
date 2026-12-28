@@ -22,11 +22,15 @@ export type Estimate = { mean: number; words: number; listMean: number; soon: nu
 // `note` is a few words about the card's tuning ("tuned +18%"), or empty. `tuning` is true while the engine is finding the card's fastest build.
 // `measuring` is the part where the window's focus matters. `background`: it has waited two minutes for that and carries on without.
 // `driver` is the card's driver version, `vendor` its maker, and `changed` says what is new since the card was last timed on this PC.
-export type Card = { state: 'starting' | 'restarting' | 'ready' | 'none'; name: string; note: string; tuning: boolean; measuring?: boolean; background?: boolean; driver: string; vendor: '' | 'nvidia' | 'amd' | 'intel'; changed: '' | 'driver' | 'card' };
+// `build` is the build it hunts with right now, which is not always the remembered fastest one ('' without a card).
+export type Card = { state: 'starting' | 'restarting' | 'ready' | 'none'; name: string; note: string; tuning: boolean; measuring?: boolean; background?: boolean; driver: string; vendor: '' | 'nvidia' | 'amd' | 'intel'; changed: '' | 'driver' | 'card'; build: '' | 'stock' | 'reg128' };
 export type BenchmarkEvent =
   | { phase: 'warmup' | 'measuring'; remaining: number }
   | { phase: 'done'; rate: number }
   | { phase: 'failed'; message: string };
+// What became of a score the user chose to share. 'unsent' is certain. 'unconfirmed': it was sent
+// and the answer got lost, so it may be stored. Sending the same score again never stores it twice.
+export type Shared = { outcome: 'sent' } | { outcome: 'unsent' | 'unconfirmed'; message: string };
 // `cpu` is the processor's own name for itself.
 export type About = { threads: number; cpu: string; card: Card };
 // One card's timing, as kept in tune.json next to the vault file. Speeds are keys per second; `at` is seconds since 1970.
@@ -41,7 +45,7 @@ export type Tuned = {
   benchmark_rate?: number | null;
   at: number;
   problem: string;
-  shared: '' | 'yes' | 'no';
+  shared: '' | 'yes' | 'no' | 'unsure';
   redo: boolean;
 };
 export type EngineDetails = { cpu: string; threads: number; card: Card; tuned: Tuned | null };
@@ -73,17 +77,20 @@ function sub<T>(name: string, cb: (p: T) => void): () => void {
 }
 
 // The browser preview's stand-ins for the card and its timing.
-const previewCard: Card = { state: 'ready', name: 'Preview card (no real keys)', note: 'tuned +4%', tuning: false, driver: '600.00', vendor: 'nvidia', changed: '' };
+const previewCard: Card = { state: 'ready', name: 'Preview card (no real keys)', note: 'tuned +4%', tuning: false, driver: '600.00', vendor: 'nvidia', changed: '', build: 'reg128' };
 const previewTuned: Tuned = { card: previewCard.name, driver: '600.00', app: '0.0.0', choice: 'reg128', stock_rate: 137.3e6, alt_rate: 143.0e6, best_rate: 142.9e6, at: 1796900000, problem: '', shared: '', redo: false };
 
 // The film in local/video drives the stand-in through two hooks, in the browser preview only:
 // `__card` patches the card as the window sees it (to show a tuning run), `__findNow` ends the hunt.
+// For the interface checks: `__tuned` patches the card's timing, `__loseShare` loses the answer to the next shared speed.
 const aboutCbs = new Set<(a: About) => void>();
 if (import.meta.env.DEV && !inTauri)
   (window as unknown as Record<string, unknown>).__card = (patch: Partial<Card>) => {
     Object.assign(previewCard, patch);
     aboutCbs.forEach((cb) => cb({ threads: 15, cpu: 'Preview Processor 9000', card: { ...previewCard } }));
   };
+if (import.meta.env.DEV && !inTauri)
+  (window as unknown as Record<string, unknown>).__tuned = (patch: Partial<Tuned>) => void Object.assign(previewTuned, patch);
 
 const real = {
   about: () => invoke<About>('about'),
@@ -96,8 +103,10 @@ const real = {
     return invoke<void>('engine_benchmark', { progress });
   },
   engineCancelBenchmark: () => invoke<void>('engine_cancel_benchmark'),
-  // Yes opens the Send window with the exact message; "Don't send" there rejects, and nothing is sent.
-  engineShare: (yes: boolean) => invoke<void>('engine_share', { yes }),
+  // Opens the Send window with the exact message. "Don't send" there comes back as 'unsent'.
+  engineShare: () => invoke<Shared>('engine_share'),
+  // The answer to "share this card's speed?" is no. Nothing is sent.
+  engineKeepPrivate: () => invoke<void>('engine_keep_private'),
   onAbout: (cb: (a: About) => void) => sub('engine-about', cb),
   estimate: (start: string, end: string, anyCase: boolean, list: string, soonTries: number) =>
     invoke<Estimate>('hunt_estimate', { start, end, anyCase, list, soonTries }),
@@ -194,6 +203,8 @@ function mock(): typeof real {
   const ticks = new Set<(t: Tick) => void>();
   const hitCbs = new Set<(h: Hit) => void>();
   const findCbs = new Set<(h: Hit) => void>();
+  const overCbs = new Set<(hunt: number) => void>();
+  let huntId = 0;
   let entries: Entry[] = [];
   let remote: Entry[] = [];
   let user = '';
@@ -259,7 +270,7 @@ function mock(): typeof real {
     return { score, ok: score >= 4, hint: score < 4 && p ? 'Short passwords are easy to guess.' : '' };
   };
   return {
-    about: async () => ({ threads: 15, cpu: 'Preview Processor 9000', card: { state: 'starting', name: '', note: '', tuning: false, driver: '', vendor: '', changed: '' } }),
+    about: async () => ({ threads: 15, cpu: 'Preview Processor 9000', card: { state: 'starting', name: '', note: '', tuning: false, driver: '', vendor: '', changed: '', build: '' } }),
     engineDetails: async () => ({ cpu: 'Preview Processor 9000', threads: 15, card: { ...previewCard }, tuned: { ...previewTuned } }),
     engineSetProfile: async (next) => { profile = next; },
     engineRetune: async () => void (previewTuned.redo = true),
@@ -289,14 +300,23 @@ function mock(): typeof real {
       stopBenchmark?.('Benchmark cancelled. Nothing was sent.');
       freshRate = 0;
     },
-    engineShare: async (yes) => {
-      if (yes) {
-        if (!freshRate) throw 'Run a fresh benchmark first.';
-        const { app, choice } = previewTuned;
-        await ask('speed', { card: previewCard.name, driver: previewCard.driver, app, choice, benchmark_version: 1, benchmark_rate: freshRate });
+    engineShare: async () => {
+      if (!freshRate) throw 'Run a fresh benchmark first.';
+      const hooks = window as unknown as Record<string, unknown>;
+      const { app } = previewTuned;
+      try {
+        await ask('speed', { card: previewCard.name, driver: previewCard.driver, app, choice: previewCard.build, benchmark_version: 1, benchmark_rate: freshRate, run: '5f1d0c6ab2e94f7788d3410c9be27a60' });
+        if (hooks.__loseShare) throw ((hooks.__loseShare = false), (previewTuned.shared = 'unsure'), 'No answer came back from the VanityCloud server. Check your internet connection.');
+      } catch (e) {
+        return { outcome: previewTuned.shared === 'unsure' ? 'unconfirmed' : 'unsent', message: String(e) };
       }
       freshRate = 0;
-      previewTuned.shared = yes ? 'yes' : 'no';
+      previewTuned.shared = 'yes';
+      return { outcome: 'sent' };
+    },
+    engineKeepPrivate: async () => {
+      freshRate = 0;
+      previewTuned.shared = 'no';
     },
     onAbout: (cb) => {
       aboutCbs.add(cb);
@@ -311,6 +331,7 @@ function mock(): typeof real {
       let finds = 0;
       let beat = 0;
       clearInterval(timer);
+      huntId = hunt;
       let tried = 0;
       const t0 = performance.now();
       let shown = 0;
@@ -342,15 +363,19 @@ function mock(): typeof real {
         const entry = { address: s + mid + e, prefixLen: s.length, suffixLen: e.length, tries: Math.round(tried), at: Date.now() };
         entries = [entry, ...entries];
         hitCbs.forEach((cb) => cb({ ...entry, hunt, saved: true, waiting: false, error: '', finds, listMean: numbers.listMean }));
+        overCbs.forEach((cb) => cb(hunt));
       }, 250);
       return numbers;
     },
-    stop: async () => clearInterval(timer),
+    stop: async () => {
+      clearInterval(timer);
+      overCbs.forEach((cb) => cb(huntId));
+    },
     onTick: (cb) => (ticks.add(cb), () => ticks.delete(cb)),
     onHit: (cb) => (hitCbs.add(cb), () => hitCbs.delete(cb)),
     onFind: (cb) => (findCbs.add(cb), () => findCbs.delete(cb)),
     onEnd: () => () => {},
-    onOver: () => () => {},
+    onOver: (cb) => (overCbs.add(cb), () => overCbs.delete(cb)),
 
     status: async () => status,
     passwordCheck: async (p) => strength(p),

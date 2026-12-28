@@ -12,7 +12,7 @@
   import { luck, EARTH } from '../lib/eggs';
   import { ping, type PingSound } from '../lib/ping';
 
-  let { about, entries, onOpenVault, onStarting }: { about: About; entries: Entry[]; onOpenVault: () => void; onStarting: (hunt: number) => void } = $props();
+  let { about, entries, onOpenVault, onStarting, onStarted }: { about: About; entries: Entry[]; onOpenVault: () => void; onStarting: (hunt: number) => void; onStarted: (hunt: number) => void } = $props();
 
   const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
   const LEN = 44;
@@ -293,6 +293,7 @@
       starting = begun;
       const m = await begun;
       if (id !== hunt) return;
+      onStarted(id);
       keep(submitted);
       ({ mean, words } = m);
       if (!findCount) listMean = m.listMean;
