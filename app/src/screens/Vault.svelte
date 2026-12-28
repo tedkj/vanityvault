@@ -523,7 +523,7 @@
   </div>
   <div class="over">
     <div class="label">Start over</div>
-    <p>Delete the vault on this PC, your VanityCloud account and everything the app remembers here.</p>
+    <p>Delete the vault on this PC, your VanityCloud account, and your hunt list and settings.</p>
     <button class="btn sm danger" disabled={keyBusy} onclick={() => (close(), askBulk(''), (wiping = true))}>Delete everything</button>
   </div>
 </div>

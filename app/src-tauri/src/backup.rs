@@ -151,6 +151,7 @@ impl Wire for Http {
 }
 
 const CANCELLED: &str = "Cancelled. Nothing was sent.";
+const NEW_PASSWORD_IN_DOUBT: &str = "The new password may be set all the same: try it first when you sign in.";
 
 /// The request and its approval belong to one unlock. Closing the vault retires
 /// the request even when its answer is already on the way to the waiting thread.
@@ -424,19 +425,29 @@ impl Backup {
         self.wire.call(path, None, body).map_err(|e| e.message)
     }
 
+    /// What the user reads after a call that changes the account: if its answer got lost, the
+    /// change may be made all the same, and `then` says what that means for them.
+    fn told(e: WireError, then: &str) -> String {
+        if e.unclear() { format!("{} {then}", e.message) } else { e.message }
+    }
+
     /// A call as the signed-in user. If the server no longer knows the session, the app signs out.
     fn call(&mut self, path: &str, body: Value) -> Result<Value, String> {
         self.call_after(path, body, &|| Ok(()))
     }
 
     fn call_after(&mut self, path: &str, body: Value, before: &dyn Fn() -> Result<(), String>) -> Result<Value, String> {
-        let s = self.session.as_ref().ok_or("Sign in to your backup first.")?;
-        self.wire.call_after(path, Some(&s.token), body, before).map_err(|e| {
-            if e.status == 401 {
-                self.session = None;
-            }
-            e.message
-        })
+        self.signed_call(path, body, before).map_err(|e| e.message)
+    }
+
+    /// The same, with the whole error, for a caller that must know whether the server may have acted.
+    fn signed_call(&mut self, path: &str, body: Value, before: &dyn Fn() -> Result<(), String>) -> Result<Value, WireError> {
+        let s = self.session.as_ref().ok_or_else(|| WireError::unsent("Sign in to your backup first."))?;
+        let r = self.wire.call_after(path, Some(&s.token), body, before);
+        if matches!(&r, Err(e) if e.status == 401) {
+            self.session = None;
+        }
+        r
     }
 
     /// Sends one call per batch, telling the wire which batch each is, so the Send window can say
@@ -495,14 +506,15 @@ impl Backup {
             Ok(r) => return self.registered(at, &r),
             Err(e) => e,
         };
-        // On the first try, "don't send" and a plain no from the server mean there is no account.
-        if !again && (e.message == CANCELLED || (400..500).contains(&e.status)) {
+        // On the first try, a request that never left this PC ("don't send", or no connection) and
+        // a plain no from the server mean there is no account.
+        if !again && (e.unsent || (400..500).contains(&e.status)) {
             self.unconfirmed.remove(at);
             return Err(e.message);
         }
         // Anything else leaves it open: no answer, a server error, or "taken" for an account this
-        // PC tried to make before. Signing in to it tells. (Not after "don't send": that is no.)
-        if e.message != CANCELLED {
+        // PC tried to make before. Signing in to it tells. (Not when nothing was sent this time.)
+        if !e.unsent {
             let body = json!({ "username": fresh.username, "auth_key": B64.encode(&fresh.auth[..]) });
             match self.wire.call("login", None, body) {
                 Ok(r) if r["account_id"] == fresh.account_id.as_str() => return self.registered(at, &r),
@@ -598,7 +610,7 @@ impl Backup {
             "auth_key": B64.encode(&auth[..]),
             "wrapped_key": sealed_json(&seal(&kek, &aad(&account_id, "key/password"), &key[..])),
         });
-        let r = self.open_call("recover/finish", body)?;
+        let r = self.wire.call("recover/finish", None, body).map_err(|e| Self::told(e, NEW_PASSWORD_IN_DOUBT))?;
         self.start(username, account_id, key, &r)
     }
 
@@ -627,7 +639,7 @@ impl Backup {
             "new_auth_key": B64.encode(&auth[..]),
             "wrapped_key": sealed_json(&seal(&kek, &aad(&s.account_id, "key/password"), &s.key[..])),
         });
-        let r = self.call("password", body)?;
+        let r = self.signed_call("password", body, &|| Ok(())).map_err(|e| Self::told(e, NEW_PASSWORD_IN_DOUBT))?;
         let token = Zeroizing::new(r["token"].as_str().ok_or(BAD_ANSWER)?.to_string());
         if let Some(s) = self.session.as_mut() {
             s.token = token;
@@ -666,7 +678,7 @@ impl Backup {
         match self.wire.call("recovery", Some(&s.token), body) {
             Ok(_) => Ok(vault::recovery_text(&recovery)),
             Err(e) => {
-                if e.message != CANCELLED && (e.status == 0 || e.status >= 500) {
+                if e.unclear() {
                     self.doubt = Some(s.account_id.clone());
                 }
                 if e.status == 401 {
@@ -680,7 +692,8 @@ impl Backup {
     /// Deletes the account and everything in it from the server.
     pub fn delete_account(&mut self, password: &str) -> Result<(), String> {
         let proof = self.prove(password)?;
-        self.call("account/delete", json!({ "auth_key": proof }))?;
+        self.signed_call("account/delete", json!({ "auth_key": proof }), &|| Ok(()))
+            .map_err(|e| Self::told(e, "The account may be deleted all the same: if signing in no longer works, it is."))?;
         self.session = None;
         Ok(())
     }
@@ -1055,6 +1068,8 @@ mod tests {
     use std::sync::Arc;
 
     const FAST: Kdf = Kdf { m_kib: 64, t: 1, p: 1 };
+    /// No connection: the request never left this PC.
+    const OFFLINE: &str = "Could not connect.";
     const PW: &str = "plum-Trombone-41-glacier-kite";
     const PW2: &str = "walrus-Lantern-88-orbit-fig";
 
@@ -1101,7 +1116,7 @@ mod tests {
             before().map_err(WireError::unsent)?;
             let mut guard = self.0.lock().unwrap();
             let f = &mut *guard;
-            let fail = |status, message: &str| Err(WireError { status, message: message.into(), unsent: false });
+            let fail = |status, message: &str| Err(WireError { status, message: message.into(), unsent: [CANCELLED, OFFLINE].contains(&message) });
             if let Some((status, message)) = f.fail {
                 return fail(status, message);
             }
@@ -1152,6 +1167,10 @@ mod tests {
                     }
                     let id = a["account_id"].as_str().unwrap().to_string();
                     f.sessions.retain(|_, v| *v != id);
+                    if f.lose > 0 {
+                        f.lose -= 1;
+                        return fail(0, "No answer.");
+                    }
                     return Ok(f.open(&id));
                 }
                 "speed" => {
@@ -1196,11 +1215,15 @@ mod tests {
                         for (to, from) in [("salt", "salt"), ("kdf", "kdf"), ("auth_key", "new_auth_key"), ("wrapped_key", "wrapped_key")] {
                             a[to] = b[from].clone();
                         }
-                        return Ok(f.open(&id));
+                    } else {
+                        f.accounts.retain(|a| a["account_id"] != id.as_str());
+                        f.entries.remove(&id);
                     }
-                    f.accounts.retain(|a| a["account_id"] != id.as_str());
-                    f.entries.remove(&id);
-                    Ok(json!({}))
+                    if f.lose > 0 {
+                        f.lose -= 1;
+                        return fail(0, "No answer.");
+                    }
+                    Ok(if path == "password" { f.open(&id) } else { json!({}) })
                 }
                 "entries/list" => {
                     // Small pages, so the paging is exercised.
@@ -1307,6 +1330,48 @@ mod tests {
         b.delete_account(PW).unwrap();
         assert_eq!(b.username(), None);
         assert!(make().login(name, PW).is_err());
+    }
+
+    #[test]
+    fn a_sign_up_without_a_connection_leaves_no_doubt_about_an_account() {
+        let server = Server::default();
+        let fail = |what: Option<(u16, &'static str)>| server.0.lock().unwrap().fail = what;
+        let mut b = client(&server);
+        fail(Some((0, OFFLINE)));
+        assert_eq!(b.register("tester", PW, FAST).unwrap_err(), OFFLINE);
+        assert!(b.unconfirmed.is_empty());
+        // After a try whose answer got lost, the doubt stays until a try gets through.
+        fail(Some((0, "No answer.")));
+        assert!(b.register("tester", PW, FAST).unwrap_err().contains("may have been made"));
+        fail(Some((0, OFFLINE)));
+        assert!(b.register("tester", PW, FAST).unwrap_err().contains("may have been made"));
+        fail(None);
+        b.register("tester", PW, FAST).unwrap();
+    }
+
+    #[test]
+    fn a_lost_answer_to_a_new_password_or_a_deletion_says_what_may_have_happened() {
+        let server = Server::default();
+        let lose = |n: u32| server.0.lock().unwrap().lose = n;
+        let mut b = client(&server);
+        let recovery = b.register("tester", PW, FAST).unwrap();
+        // The server made the change, and the new password is the one that works.
+        lose(1);
+        assert!(b.change_password(PW, PW2, FAST).unwrap_err().ends_with(NEW_PASSWORD_IN_DOUBT));
+        assert!(client(&server).login("tester", PW).is_err());
+        b.login("tester", PW2).unwrap();
+        // The same with the recovery key.
+        lose(1);
+        assert!(client(&server).recover("tester", &recovery, PW, FAST).unwrap_err().ends_with(NEW_PASSWORD_IN_DOUBT));
+        b.login("tester", PW).unwrap();
+        // A server that said no, and a request the user cancelled, leave no doubt.
+        assert_eq!(b.change_password(PW2, PW2, FAST).unwrap_err(), "Wrong password.");
+        server.0.lock().unwrap().cancel_after = Some(1);
+        assert_eq!(b.change_password(PW, PW2, FAST).unwrap_err(), CANCELLED);
+        server.0.lock().unwrap().cancel_after = None;
+        lose(1);
+        assert!(b.delete_account(PW).unwrap_err().contains("may be deleted all the same"));
+        assert!(b.login("tester", PW).is_err());
     }
 
     #[test]

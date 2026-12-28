@@ -14,13 +14,15 @@
   import Logo from './lib/Logo.svelte';
   import SaveKey from './lib/SaveKey.svelte';
   import { trap } from './lib/focus';
-  import { cloud, newKey, sync, load, reset, backupSession } from './lib/cloud.svelte';
+  import { keepListed, cloud, newKey, sync, load, reset, backupSession } from './lib/cloud.svelte';
   import { live, starting, confirmed, over } from './lib/live.svelte';
 
   type Tab = 'hunt' | 'vault' | 'backup' | 'faq' | 'about';
   let tab = $state<Tab>('hunt');
   let status = $state<Status | null>(null);
   let entries = $state<Entry[]>([]);
+  // Whether `entries` is what the vault holds now: not while it is being read again, nor under a lock.
+  let listRead = $state(false);
   let about = $state<About>({ threads: 0, cpu: '', card: { state: 'starting', name: '', note: '', tuning: false, driver: '', vendor: '', changed: '', build: '' } });
   // The Engine window, and whether the question about sharing the card's speed is still open.
   let engineOpen = $state(false);
@@ -63,9 +65,13 @@
   // A response to an earlier request must not repopulate the list after locking or deletion.
   let listRequest = 0;
   async function refresh() {
+    listRead = false;
     const request = ++listRequest;
     const result = await engine.list();
-    if (status === 'open' && request === listRequest) entries = result;
+    if (status === 'open' && request === listRequest) {
+      entries = result;
+      listRead = true;
+    }
   }
 
   // New finds go to VanityCloud by themselves when the user chose that and is signed in. Bursts
@@ -138,7 +144,8 @@
     // Hunt list finds can arrive in bursts, so the vault list is reloaded a few times a second at most.
     let soon = 0;
     const offFind = engine.onFind(() => (soon ||= window.setTimeout(() => ((soon = 0), found()), 300)));
-    return () => (offAbout(), offHit(), offFind(), clearTimeout(soon), clearTimeout(autoTimer));
+    const offListed = keepListed();
+    return () => (offAbout(), offHit(), offFind(), offListed(), clearTimeout(soon), clearTimeout(autoTimer));
   });
 
   function opened() {
@@ -160,6 +167,7 @@
       setGpuProfile('desktop', false);
     }
     entries = [];
+    listRead = false;
     reset();
     tab = 'hunt';
     status = 'none';
@@ -184,6 +192,7 @@
     lockErr = '';
     engineOpen = false;
     entries = [];
+    listRead = false;
     reset();
     status = 'locked';
     lockNote = why;
@@ -209,6 +218,7 @@
       lockErr = '';
       engineOpen = false;
       entries = [];
+    listRead = false;
       reset();
       status = 'locked';
       lockNote = why;
@@ -300,19 +310,20 @@
           <b>GPU{#if about.card.vendor}<span class="maker"> &middot; {MAKER[about.card.vendor]}</span>{/if}</b>
           <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
           <div class="model" title={about.card.name} onclick={warm}>{cardModel(about.card.name)}</div>
-          <div class="profiles" role="group" aria-label="GPU profile">
+          <div class="effort">Effort:</div>
+          <div class="profiles" role="group" aria-label="GPU effort">
             <button
               aria-pressed={gpuProfile === 'desktop'}
               title="Shorter batches keep your PC responsive while you use it."
               onclick={() => setGpuProfile('desktop')}
-            >Desktop</button>
+            >Normal</button>
             <button
               aria-pressed={gpuProfile === 'maximum'}
               title="Larger batches can hunt faster, use more power and take longer to stop."
               onclick={() => setGpuProfile('maximum')}
             >Maximum</button>
           </div>
-          {#if profileError}<div class="profile-error" role="alert">Couldn’t apply the GPU profile. Try again.</div>{/if}
+          {#if profileError}<div class="profile-error" role="alert">Couldn’t change the GPU effort. Try again.</div>{/if}
           {#if about.card.tuning}
             <div class="timing" role="status">
               {#if huntLive && about.card.measuring}
@@ -344,6 +355,11 @@
           {:else if about.card.state === 'restarting'}
             <div class="busy-pulse shaders">Restarting the GPU</div>
             <div class="soon">Its driver stopped answering. Hunts run on the CPU meanwhile and move back by themselves.</div>
+          {:else if about.card.fault}
+            <div class="soon">
+              {about.card.fault === 'wrong' ? 'Your GPU gave a wrong answer, so it is out of use.' : "Your GPU's driver kept failing, so it is out of use."}
+              Hunts run on the CPU until you restart VanityVault.
+            </div>
           {:else}
             <div class="soon">No usable GPU found, so hunts run on the CPU.</div>
           {/if}
@@ -354,7 +370,7 @@
     </nav>
 
     <main bind:this={mainEl}>
-      <div class="pane" class:show={tab === 'hunt'}><Hunt {about} {entries} {onStarting} onStarted={confirmed} onOpenVault={() => (tab = 'vault')} /></div>
+      <div class="pane" class:show={tab === 'hunt'}><Hunt {about} {entries} {listRead} {onStarting} onStarted={confirmed} onOpenVault={() => (tab = 'vault')} /></div>
       {#if status === 'open'}
         {#if tab === 'vault'}<div class="pane show"><Vault {entries} onHunt={() => (tab = 'hunt')} onBackup={() => (tab = 'backup')} onChanged={refresh} onDeleted={deleted} /></div>{/if}
         {#if tab === 'backup'}<div class="pane show"><Backup {entries} onOpenVault={() => (tab = 'vault')} onAuto={autoBackup} /></div>{/if}
@@ -535,11 +551,14 @@
     white-space: nowrap;
     text-overflow: ellipsis;
   }
+  .effort {
+    margin-top: 10px;
+  }
   .profiles {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 2px;
-    margin-top: 10px;
+    margin-top: 5px;
     padding: 3px;
     border: 1px solid var(--line);
     border-radius: 9px;

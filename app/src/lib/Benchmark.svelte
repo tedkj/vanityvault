@@ -83,11 +83,11 @@
       <div class="score" role="status">
         <b>{(event.rate / 1e6).toFixed(2)}</b> million keys / second
       </div>
-      <p>15-second average after a 5-second warmup. Your usual GPU profile is unchanged.</p>
+      <p>15-second average after a 5-second warmup. Your own effort setting is unchanged.</p>
       {#if unsure}
         <p class="unsure"><b>This score may have been shared.</b> It was sent, but no clear answer came back. You can send it again: the same run is stored only once.</p>
       {:else}
-        <p>Nothing has been sent. Review the score, test version, card, driver, app version and GPU build before choosing whether to share.</p>
+        <p>Nothing has been shared. Review the score, test version, card, driver, app version and GPU build before choosing whether to share.</p>
       {/if}
     {:else}
       <div class="notice">

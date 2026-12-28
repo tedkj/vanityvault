@@ -16,7 +16,7 @@ function load(localStorage) {
   return exports.prefs;
 }
 
-test('the GPU profile defaults to Desktop and persists independently of vault preferences', () => {
+test('the GPU profile defaults to Normal (desktop) and persists independently of vault preferences', () => {
   const data = new Map();
   const storage = { getItem: (k) => data.get(k) ?? null, setItem: (k, v) => data.set(k, v) };
   const prefs = load(storage);

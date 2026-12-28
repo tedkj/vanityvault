@@ -44,6 +44,8 @@
   // What is running right now ('' when idle), the last error and the last good news.
   let busy = $state('');
   let err = $state('');
+  // Why the listing could not be fetched. Gone once it has been (`keepListed` tries again).
+  let listErr = $state('');
   let note = $state('');
 
   const setting = $derived(mode === 'create' || mode === 'forgot' || panel === 'password');
@@ -59,7 +61,10 @@
   $effect(() => {
     sync().then(() => {
       if (cloud.signedIn) return load();
-    }).catch((e) => (err = String(e)));
+    }).catch((e) => (listErr = String(e)));
+  });
+  $effect(() => {
+    if (cloud.loaded) listErr = '';
   });
   // The server ended the session: straight to sign-in, with the username filled in.
   $effect(() => {
@@ -253,7 +258,7 @@
           <rect class="lit glow" x="132" y="46" width="40" height="32" rx="7" />
           <path class="hole" d="M152 58v8" />
         </svg>
-        <span class="label">On your PC</span><b>Keys get locked</b>With a key that never leaves.
+        <span class="label">On your PC</span><b>Keys get locked</b>With a key only you can open.
       </div>
       <div>
         <!-- A cloud holding a locked box, with locked data arriving from below. -->
@@ -273,7 +278,7 @@
       <p>Each time the app sends data to the VanityCloud server, a window first shows you the exact message, byte for byte. Nothing leaves this PC until you click Send. Only fetching your locked boxes and signing out skip it: they send no data, just your session pass.</p>
     </div>
     {#if note}<div class="hint good">{note}</div>{/if}
-    {#if err}<div class="hint bad" role="alert">{err}</div>{/if}
+    {#if err || listErr}<div class="hint bad" role="alert">{err || listErr}</div>{/if}
     {#if cloud.remembered}
       <div class="row top">
         <button class="btn pri" disabled={!!busy} onclick={() => go('signin')}>Sign in as {cloud.remembered}</button>
@@ -302,7 +307,7 @@
         <h1>Sign in to your <em class="s">backup.</em></h1>
         {#if cloud.ended}
           <p class="lead">
-            You're signed out of VanityCloud: locking the vault signs the backup out, and so do 12 hours without use. Nothing was lost. Sign in again to back up and restore keys. Until then, new finds
+            You're signed out of VanityCloud: locking the vault signs the backup out, and so do 12 hours without use and a new password. Nothing was lost. Sign in again to back up and restore keys. Until then, new finds
             stay in the vault on this PC.
           </p>
         {:else}
@@ -344,9 +349,10 @@
           <input type="checkbox" bind:checked={agreed} />
           <span>I understand that nobody can reset this password. If I lose it and the VanityCloud recovery key, the backup stays locked for good.</span>
         </label>
+        <div class="hint">Sign in at least once every 24 months. An account nobody signs in to for that long is deleted, with the keys in it. The vault on your PC is never touched.</div>
       {/if}
 
-      {#if err}<div class="hint bad" role="alert">{err}</div>{/if}
+      {#if err || listErr}<div class="hint bad" role="alert">{err || listErr}</div>{/if}
 
       {#if mode === 'create'}
         <button class="btn pri" disabled={!name.trim() || !fresh || !agreed || !vaultPw || !!busy} onclick={create}>
@@ -376,7 +382,7 @@
   {:else}
     <div class="label">Backup &middot; signed in as {username}</div>
     <h1>Your spare <em class="s">copy.</em></h1>
-    <p class="lead">Locked on this PC, stored online. Back up, restore and remove keys in the Vault, where each key shows where it is kept.</p>
+    <p class="lead">Locked on this PC, stored online. Back up, restore and remove keys in the Vault, where each key shows where it is kept. Every sign-in keeps the account for another 24 months.</p>
 
     <div class="tiles">
       <div><span class="label">On this PC</span><b>{entries.length}</b></div>
@@ -392,6 +398,7 @@
     </div>
     {#if note}<div class="hint good">{note}</div>{/if}
     {#if err}<div class="hint bad" role="alert">{err}</div>{/if}
+    {#if listErr}<div class="hint bad" role="alert">{listErr}</div>{/if}
     {#if cloud.autoErr}<div class="hint bad" role="alert">{cloud.autoErr}</div>{/if}
     <label class="tick auto">
       <input type="checkbox" checked={auto} onchange={(e) => setAuto(e.currentTarget)} />

@@ -1708,6 +1708,11 @@ mod tests {
                     Pattern::parse(&spelling(start), &spelling(end), any_case).unwrap());
                 gpu.set_pattern(pat.as_ref()).unwrap();
                 gpu.set_list(with_list.then_some(&packed)).unwrap();
+                if pat.is_none() {
+                    // Without a main pattern this setting is a leftover from the hunt before, which
+                    // may have been the other one. List words must match all the same.
+                    gpu.any_case = !any_case as u32;
+                }
                 unsafe {
                     ExecuteKernel::new(&kernel).set_arg(&input).set_arg(&output)
                         .set_arg(&gpu.pats).set_arg(&gpu.npat).set_arg(&gpu.any_case)

@@ -172,6 +172,9 @@ pub struct Card {
     /// The build the card hunts with right now, "stock" or "reg128". Not always the one that is
     /// remembered as the fastest: that one can fail to build or fail its check at the next start.
     build: &'static str,
+    /// Why a card that worked is out of use until the app restarts: "wrong" after an answer that
+    /// was not true, "driver" when its driver kept failing. Empty for "none" when none was found.
+    fault: &'static str,
 }
 
 #[derive(Clone, Serialize)]
@@ -318,8 +321,12 @@ fn take_out<T>(slot: &mut Option<T>, wipe: impl FnOnce(&mut T), failures: &mut V
             drop(gpu);
         }));
     }
-    let gone = matches!(trouble, Trouble::Lied(_)) || give_up(failures, Instant::now());
-    Card { state: if gone { "none" } else { "restarting" }, ..Card::default() }
+    let fault = match trouble {
+        Trouble::Lied(_) => "wrong",
+        Trouble::Hiccup(_) if give_up(failures, Instant::now()) => "driver",
+        Trouble::Hiccup(_) => "",
+    };
+    Card { state: if fault.is_empty() { "restarting" } else { "none" }, fault, ..Card::default() }
 }
 
 /// Opens the card, checks it and gives it the build it runs fastest. A driver that crashes
@@ -331,7 +338,7 @@ fn open_card(app: &AppHandle) -> Result<(Gpu, Card), String> {
         if let Ok(path) = tune_file(app) {
             g.tune(path);
         }
-        let now = Card { state: "ready", name: g.name.clone(), note: g.note(), tuning: g.tuning(), measuring: g.measuring(), background: g.background(), driver: g.driver.clone(), vendor: g.vendor, changed: g.changed, build: g.active_build() };
+        let now = Card { state: "ready", name: g.name.clone(), note: g.note(), tuning: g.tuning(), measuring: g.measuring(), background: g.background(), driver: g.driver.clone(), vendor: g.vendor, changed: g.changed, build: g.active_build(), fault: "" };
         g.take_note();
         Ok((g, now))
     }))
@@ -855,7 +862,7 @@ fn reopen(app: AppHandle, gpu: Arc<Mutex<Option<Gpu>>>, card: Arc<Mutex<Card>>) 
                 *gpu.held() = Some(g);
                 now
             }
-            None => Card { state: "none", ..Card::default() },
+            None => Card { state: "none", fault: "driver", ..Card::default() },
         };
         *card.held() = now.clone();
         let _ = app.emit("engine-about", about_now(now));
@@ -1433,26 +1440,29 @@ mod tests {
     #[test]
     fn a_benchmark_treats_the_card_as_a_hunt_does() {
         type Work = fn(&mut &'static str) -> Result<u64, Halt>;
-        let cases: [(&str, Work, &str); 5] = [
-            ("cancelled", |_| Err(Halt::CalledOff("Benchmark cancelled.".into())), "ready"),
-            ("focus lost", |_| Err(Halt::CalledOff(FOCUS_LOST.into())), "ready"),
-            ("driver error", |_| Err(Trouble::Hiccup("reset".into()).into()), "restarting"),
-            ("driver panic", |_| panic!("the driver crashed (this panic is part of the test)"), "restarting"),
-            ("wrong answer", |_| Err(Trouble::Lied("not a match".into()).into()), "none"),
+        let cases: [(&str, Work, &str, &str); 5] = [
+            ("cancelled", |_| Err(Halt::CalledOff("Benchmark cancelled.".into())), "ready", ""),
+            ("focus lost", |_| Err(Halt::CalledOff(FOCUS_LOST.into())), "ready", ""),
+            ("driver error", |_| Err(Trouble::Hiccup("reset".into()).into()), "restarting", ""),
+            ("driver panic", |_| panic!("the driver crashed (this panic is part of the test)"), "restarting", ""),
+            ("wrong answer", |_| Err(Trouble::Lied("not a match".into()).into()), "none", "wrong"),
         ];
-        for (name, work, after) in cases {
+        for (name, work, after, why) in cases {
             let gpu = Mutex::new(Some("card"));
             let mut failures = Vec::new();
             let mut wiped = 0;
             let mut slot = idle_card(&gpu).expect(name);
             // One at a time: a second benchmark has to wait its turn.
             assert!(idle_card(&gpu).is_none());
-            let state = match attempt(&mut slot, work) {
-                Err(Halt::Failed(trouble)) => take_out(&mut slot, |_| wiped += 1, &mut failures, &trouble).state,
-                _ => "ready",
+            let (state, fault) = match attempt(&mut slot, work) {
+                Err(Halt::Failed(trouble)) => {
+                    let now = take_out(&mut slot, |_| wiped += 1, &mut failures, &trouble);
+                    (now.state, now.fault)
+                }
+                _ => ("ready", ""),
             };
             drop(slot);
-            assert_eq!(state, after, "{name}");
+            assert_eq!((state, fault), (after, why), "{name}");
             assert_eq!(wiped, usize::from(after != "ready"), "{name}");
             assert_eq!(failures.len(), usize::from(after == "restarting"), "{name}");
             // The next hunt finds the card where it left it, or none, and then runs on the processor.
@@ -1471,7 +1481,8 @@ mod tests {
         let mut failures = vec![Instant::now(); MAX_FAILURES - 1];
         let mut slot = Some("card");
         let trouble = Trouble::Hiccup("reset".into());
-        assert_eq!(take_out(&mut slot, |_| panic!("so is this one"), &mut failures, &trouble).state, "none");
+        let now = take_out(&mut slot, |_| panic!("so is this one"), &mut failures, &trouble);
+        assert_eq!((now.state, now.fault), ("none", "driver"));
         assert!(slot.is_none());
         // A lock a crashed thread left behind is not a busy card.
         let gpu = Mutex::new(Some("card"));
@@ -1509,6 +1520,8 @@ mod tests {
             let (slot, run) = (slot.clone(), run.clone());
             std::thread::spawn(move || tx.send(claim_card(&slot, &run).is_none()).unwrap())
         };
+        // Stopped while it waits, and not before it has begun to.
+        assert!(rx.recv_timeout(Duration::from_millis(150)).is_err());
         run.store(false, Ordering::SeqCst);
         assert!(rx.recv_timeout(Duration::from_secs(3)).unwrap());
         drop(busy);

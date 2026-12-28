@@ -68,6 +68,7 @@
     {#if cloud && !cloud.signedIn && !accountDeleted}
       <p class="note">Have a VanityCloud account? Sign in under Backup first to delete it too. Otherwise it stays online.</p>
     {/if}
+    <p class="note">A vault file that was set aside or moved out of the way stays in the vault folder, still locked.</p>
     <div class="box">Keys you haven't copied somewhere else are gone for good. This can't be undone.</div>
 
     <span class="kt vault fld">Vault password</span>

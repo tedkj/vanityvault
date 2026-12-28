@@ -66,7 +66,7 @@ export const FAQ: Faq = [
         q: 'How is hunt speed measured?',
         a: [
           'The large number updates once a second and averages about eight seconds of work. The GPU reports full batches, so the app measures the time between completed batches. The total tried keeps updating four times a second.',
-          'Hover over the speed to compare time with this window in focus and time in the background. Each average appears after five seconds of work in that state. Starting a hunt, switching GPU profiles or moving between CPU and GPU resets the comparison. Other apps using the graphics card can affect either number.',
+          'Hover over the speed to compare time with this window in focus and time in the background. Each average appears after five seconds of work in that state. Starting a hunt, switching the GPU effort or moving between CPU and GPU resets the comparison. Other apps using the graphics card can affect either number.',
         ],
       },
       {
@@ -74,13 +74,13 @@ export const FAQ: Faq = [
         a: [
           'Switching windows or running a game or render can affect the speed. During the first hunt or a retune, switching windows restarts timing when you return. If there is no result after two minutes, the app carries on timing in the background: the two builds take turns, so other work slows both of them about equally. Your hunt never stops for this.',
           'To share a speed, stop the hunt and choose Benchmark GPU in the Engine window. Keep VanityVault in front for 5 seconds of warmup and 15 seconds of measurement. Leaving the window discards the test and lets you retry.',
-          'The benchmark uses Maximum with a fixed pattern and no list. It saves no keys and leaves your normal GPU profile unchanged. Only a fresh result can be shared. You see the exact message before you decide whether to send it.',
+          'The benchmark uses Maximum with a fixed pattern and no list. It saves no keys and leaves your own effort setting unchanged. Only a fresh result can be shared. You see the exact message before you decide whether to send it.',
         ],
       },
       {
-        q: 'Should I choose Desktop or Maximum?',
+        q: 'Effort: should I choose Normal or Maximum?',
         a: [
-          'Choose Desktop if you’re using the PC while it hunts. The graphics card works in shorter batches to keep the desktop responsive. Maximum uses larger batches for speed and may use more power. Stop waits for the current batch to finish.',
+          'Effort is how hard the graphics card works. Choose Normal if you’re using the PC while it hunts. The graphics card works in shorter batches to keep the desktop responsive. Maximum uses larger batches for speed and may use more power. Stop waits for the current batch to finish.',
           'Once the graphics card is ready, you can switch in the Engine panel on the left, even during a hunt. VanityVault remembers your choice on this PC.',
         ],
       },
@@ -103,7 +103,7 @@ export const FAQ: Faq = [
         q: 'What do I need to write down?',
         a: [
           'For the vault: your vault password and vault recovery key. If you use VanityCloud, also your username, VanityCloud password and VanityCloud recovery key.',
-          'The app stores none of these, and nobody can reset them for you. A lost recovery key is the one thing you can replace yourself, as long as you still know the password that goes with it. Keep them somewhere safe, away from your PC.',
+          'The app stores no password and no recovery key, and nobody can reset them for you. A lost recovery key is the one thing you can replace yourself, as long as you still know the password that goes with it. Keep them somewhere safe, away from your PC.',
         ],
       },
       {

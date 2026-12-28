@@ -103,16 +103,23 @@
               <span>The driver is preparing the key program. Hunts use the processor until it is done.</span>
             {:else}
               <b>None in use</b>
-              <span>No usable graphics card was found, so hunts run on the processor.</span>
+              {#if d.card.fault}
+                <span>
+                  {d.card.fault === 'wrong' ? 'The graphics card gave a wrong answer. No wrong key was saved, but it is out of use.' : "The graphics card's driver kept failing, so the card is out of use."}
+                  Hunts run on the processor until you restart VanityVault.
+                </span>
+              {:else}
+                <span>No usable graphics card was found, so hunts run on the processor.</span>
+              {/if}
             {/if}
           </dd>
         </div>
         {#if d.card.state === 'ready'}
           <div>
-            <dt>GPU profile</dt>
+            <dt>GPU effort</dt>
             <dd>
-              <b>{gpuProfile === 'maximum' ? 'Maximum' : 'Desktop'}</b>
-              <span>Desktop uses shorter batches to keep your PC responsive. Maximum uses larger batches for speed. It may draw more power and take longer to stop.</span>
+              <b>{gpuProfile === 'maximum' ? 'Maximum' : 'Normal'}</b>
+              <span>Normal uses shorter batches to keep your PC responsive. Maximum uses larger batches for speed. It may draw more power and take longer to stop.</span>
               <span>Switch in the sidebar, even during a hunt. The change takes effect between batches.</span>
             </dd>
           </div>

@@ -80,8 +80,9 @@ Get-AuthenticodeSignature .\VanityVault_0.4.3_x64-setup.exe | Format-List
   without a warning.
 - **What is kept outside the vault.** The app remembers a few things in its own folders on your
   PC, in plain text: the words of your hunt list, how the vault list is sorted, whether new finds
-  are backed up by themselves, your graphics card's timing (`tune.json`: its name, driver and
-  speeds) and the vault's save counter (`seen.json`, for the older-copy warning). No key and no
+  are backed up by themselves, the graphics card effort you picked, the card's timing
+  (`tune.json`: its name, driver and speeds) and the vault's save counter under the vault's random
+  id (`seen.json`, for the older-copy warning). No key and no
   address is among them. The hunt list shows which words you looked for, which says
   nothing about your keys, but your finds start or end with those words, so it is a hint about which
   addresses may be yours.
@@ -91,7 +92,8 @@ Get-AuthenticodeSignature .\VanityVault_0.4.3_x64-setup.exe | Format-List
   the environment variables that could point the OpenCL loader at another DLL, or WebView2 at
   another browser, another data folder or extra switches (the list is `IGNORED` in `single.rs`;
   see also `build.rs`). Registry policies set on the PC still apply: those are the PC owner's.
-- **Changing a password does not re-lock what is already locked.** The vault's keys are locked
+- **Changing a password does not re-lock what is already locked.** (The vault password is changed
+  with the vault recovery key, from the lock screen.) The vault's keys are locked
   with one vault key, and your password (and your recovery key) each wrap that vault key. A new
   password wraps the same vault key again. So if someone had your old password and a copy of
   the vault file from then, the new password does not shut them out of later copies of the
@@ -165,16 +167,16 @@ Get-AuthenticodeSignature .\VanityVault_0.4.3_x64-setup.exe | Format-List
 
 ## The graphics card tunes itself
 
-When the GPU is ready, choose a profile under its name in the Engine sidebar. You can switch
+When the GPU is ready, choose its **effort** under its name in the Engine sidebar. You can switch
 while hunting. The change applies between batches, and the app remembers your choice on this PC.
 
-- **Desktop** is the default for using the PC while hunting. It aims for batches of 40–60 ms.
+- **Normal** is the default, for using the PC while hunting. It aims for batches of 40–60 ms.
 - **Maximum** ramps up to 24,772,608 candidates per batch on fast cards. It uses smaller batches
   on slower or busy cards. It may use more power, and Stop and new finds wait for the current
   batch to finish. It checks the first and last address digits before formatting the rest,
   skipping only addresses that cannot match the main pattern or either end of a list word.
 
-The app adjusts to the card and its current load. Both profiles use the same key generation
+The app adjusts to the card and its current load. Both settings use the same key generation
 and verification. Neither changes the card's clocks, voltage or power limits.
 If you switch during a timing comparison, the app starts the measurements again for both builds.
 Keep VanityVault in focus while it measures the GPU during the first hunt or a retune.
@@ -205,7 +207,7 @@ itself. Both builds are the same source, `kernel/grind.cl`; only the compiler op
   is active. Version 1 uses the selected GPU build on Maximum, an exact prefix and suffix of ten
   lowercase z characters each and no hunt list. It warms up for five seconds, then counts complete
   batches for at least 15 seconds and divides by actual elapsed time. Switching windows or
-  cancelling discards the run. No keys are saved. Your usual profile and hunt records stay intact.
+  cancelling discards the run. No keys are saved. Your effort setting and hunt records stay intact.
 - **Sharing is optional.** The last benchmark is displayed separately from tuning and hunt speeds.
   Only a fresh result can be shared. The Send window shows the exact payload before approval.
   It contains the card, driver, app version, GPU build, benchmark version, measured keys per

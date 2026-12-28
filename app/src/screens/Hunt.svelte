@@ -12,7 +12,7 @@
   import { luck, EARTH } from '../lib/eggs';
   import { ping, type PingSound } from '../lib/ping';
 
-  let { about, entries, onOpenVault, onStarting, onStarted }: { about: About; entries: Entry[]; onOpenVault: () => void; onStarting: (hunt: number) => void; onStarted: (hunt: number) => void } = $props();
+  let { about, entries, listRead, onOpenVault, onStarting, onStarted }: { about: About; entries: Entry[]; listRead: boolean; onOpenVault: () => void; onStarting: (hunt: number) => void; onStarted: (hunt: number) => void } = $props();
 
   const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
   const LEN = 44;
@@ -54,6 +54,8 @@
   let found = $state<Hit | null>(null);
   // The result stays mounted when a user deletes the key on the Vault tab.
   const inVault = $derived(!!found && entries.some((e) => e.address === found?.address));
+  // The list is read again after a find and after an unlock: until it has been, it says nothing.
+  const missing = $derived(!!found && listRead && !inVault);
   let noise = $state('');
   let copied = $state('');
   let onGpu = $state(false);
@@ -473,7 +475,7 @@
     <div class="hitcard">
       <div class="addr mono sel"><Addr address={found.address} prefixLen={found.prefixLen} suffixLen={found.suffixLen} /></div>
       <div class="meta mono">
-        {#if found.saved && inVault}
+        {#if found.saved && !missing}
           <span class="g">&#10003; checked a second time, then locked in your vault</span>
         {:else if found.saved}
           <span class="bad">This key is missing from the current vault list. Check the Vault before using the address.</span>

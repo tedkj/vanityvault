@@ -23,7 +23,8 @@ export type Estimate = { mean: number; words: number; listMean: number; soon: nu
 // `measuring` is the part where the window's focus matters. `background`: it has waited two minutes for that and carries on without.
 // `driver` is the card's driver version, `vendor` its maker, and `changed` says what is new since the card was last timed on this PC.
 // `build` is the build it hunts with right now, which is not always the remembered fastest one ('' without a card).
-export type Card = { state: 'starting' | 'restarting' | 'ready' | 'none'; name: string; note: string; tuning: boolean; measuring?: boolean; background?: boolean; driver: string; vendor: '' | 'nvidia' | 'amd' | 'intel'; changed: '' | 'driver' | 'card'; build: '' | 'stock' | 'reg128' };
+// `fault` says why a card that worked is out of use until the app restarts: a 'wrong' answer, or a 'driver' that kept failing.
+export type Card = { state: 'starting' | 'restarting' | 'ready' | 'none'; name: string; note: string; tuning: boolean; measuring?: boolean; background?: boolean; driver: string; vendor: '' | 'nvidia' | 'amd' | 'intel'; changed: '' | 'driver' | 'card'; build: '' | 'stock' | 'reg128'; fault?: '' | 'wrong' | 'driver' };
 export type BenchmarkEvent =
   | { phase: 'warmup' | 'measuring'; remaining: number }
   | { phase: 'done'; rate: number }

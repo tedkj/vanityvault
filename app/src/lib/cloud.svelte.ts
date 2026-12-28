@@ -85,6 +85,19 @@ export async function load() {
   }
 }
 
+/** Automatic backup and the sidebar wait for a listing. One that failed (the connection was gone for
+ *  a moment) is fetched again until it works. Returns what stops this. */
+export function keepListed(every = 30_000) {
+  // One at a time: a listing waits its turn behind a Send window that is open.
+  let asking = false;
+  const timer = setInterval(() => {
+    if (asking || !cloud.signedIn || cloud.loaded) return;
+    asking = true;
+    load().catch(() => {}).finally(() => (asking = false));
+  }, every);
+  return () => clearInterval(timer);
+}
+
 /** Signed out by the app (vault locked or deleted): forget what was shown. */
 export function reset() {
   ++session;

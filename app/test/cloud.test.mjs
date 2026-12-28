@@ -18,7 +18,7 @@ async function setup() {
   const modules = new Map([['./engine', { engine }], ['./prefs', { prefs: { autoBackup: false } }]]);
   const api = {};
   // The state module uses $state only for initial values. No subscriptions are needed here.
-  runInNewContext(outputText, { exports: api, require: (name) => modules.get(name), $state: (value) => value });
+  runInNewContext(outputText, { exports: api, require: (name) => modules.get(name), $state: (value) => value, setInterval: (...a) => setInterval(...a), clearInterval: (t) => clearInterval(t) });
   await api.sync();
   return { engine, ...api };
 }
@@ -123,4 +123,36 @@ test('a restore that was not written is an error each time, and only the one tha
   assert.equal(cloud.note, '2 keys restored to the vault on this PC.');
   assert.equal(cloud.err, '');
   assert.equal(refreshed, 1);
+});
+
+test('after an outage the listing comes back by itself', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const { cloud, engine, keepListed, load, reset } = await setup();
+  const stop = keepListed();
+  const settle = () => new Promise(setImmediate);
+  let online = true;
+  let asked = 0;
+  engine.backupList = async () => { asked++; if (!online) throw 'Could not reach the VanityCloud server.'; return listing('one'); };
+  await load();
+  t.mock.timers.tick(300_000);
+  assert.equal(asked, 1); // A listing that worked is not fetched over and over.
+  online = false;
+  await assert.rejects(load());
+  assert.equal(cloud.loaded, false);
+  t.mock.timers.tick(30_000);
+  await settle();
+  assert.equal(cloud.loaded, false);
+  online = true;
+  t.mock.timers.tick(30_000);
+  await settle();
+  assert.equal(cloud.loaded, true);
+  assert.equal(cloud.remote[0].address, 'one');
+  // Signed out or stopped, it asks nothing.
+  asked = 0;
+  reset();
+  t.mock.timers.tick(300_000);
+  cloud.signedIn = true;
+  stop();
+  t.mock.timers.tick(300_000);
+  assert.equal(asked, 0);
 });
